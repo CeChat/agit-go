@@ -49,10 +49,10 @@ jobs:
           git -C "$WORK" config user.email "ci@example.com"
 
           (cd "$WORK" && "$RUNNER_TEMP/bin/agit" --json doctor)
-          (cd "$WORK" && "$RUNNER_TEMP/bin/agit" --json init)
+          (cd "$WORK" && "$RUNNER_TEMP/bin/agit" --json init ci/smoke)
           (cd "$WORK" && "$RUNNER_TEMP/bin/agit" --json status)
-          (cd "$WORK" && "$RUNNER_TEMP/bin/agit" --json discover)
           (cd "$WORK" && "$RUNNER_TEMP/bin/agit" --json scan)
+          (cd "$WORK" && "$RUNNER_TEMP/bin/agit" --json log)
 
           # Verify MCP stdio server responds to initialize and tools/list with all 8 tools
           MCP_OUT="$(
