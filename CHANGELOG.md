@@ -5,6 +5,18 @@ All notable changes to **aggo** (`github.com/CeChat/agit-go`) will be documented
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.3] - 2026-12-15
+
+### Added
+- **Persistent Hub login & automatic token refresh**: Persist `refresh_token` and `refresh_expires_at` in `~/.agit/credentials.json`, proactively refresh tokens expiring within 60 seconds via `POST /api/auth/refresh`, and automatically retry once on HTTP `401` or Git smart-HTTP auth errors (`push`, `fetch`, `clone`) with mutex and disk-rotation protection.
+- **OMP v19.6.1 universal agentic & multi-agent support**:
+  - Extract `task` subagent result summaries and artifact/patch/session paths, and add recursive `DiscoverSubSessions()` for nested `<stem>/<AgentId>.jsonl` child sessions.
+  - Parse `bashExecution`, `pythonExecution`, `branchSummary`, `compactionSummary`, `fileMention`, `/tan` custom messages, `steering: true` interjections, `redactedThinking`, `anthropicServerTool`, and multimodal content blocks.
+  - Track `activeLeafId` so off-branch entries (`model_usage`, `sampling_change`, `credential_pin`) never truncate active history, align the 256-byte Title Slot (`v: 1`, `updatedAt`, `pad`) and Unix ms timestamps, match OMP v19.6.1 CWD directory encoding, and use FIFO `toolCallId` pairing in `Render()`.
+
+### Fixed
+- **`ryu-rs` fixed-point threshold in `CanonicalizeJSON`**: Use `1e-5` as the fixed-point lower bound (formatting e.g. `5.6832e-5` as `0.000056832`) for byte-identical `_object_hash` verification against `agent-git.com` (verified live on real OMP multi-agent parent + subagent sessions, Pi, and Codex agentic sessions).
+
 ## [0.3.2] - 2026-12-15
 
 ### Added
