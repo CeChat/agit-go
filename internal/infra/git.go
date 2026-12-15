@@ -47,11 +47,25 @@ func RunGit(ctx context.Context, dir string, env []string, args ...string) (*Git
 		Stderr: stderr.String(),
 	}
 	if err != nil {
+		safeArgs := sanitizeGitArgs(args)
 		if exitErr, ok := err.(*exec.ExitError); ok {
 			res.ExitCode = exitErr.ExitCode()
-			return res, fmt.Errorf("git %s failed (exit %d): %s", strings.Join(args, " "), res.ExitCode, strings.TrimSpace(res.Stderr))
+			return res, fmt.Errorf("git %s failed (exit %d): %s", strings.Join(safeArgs, " "), res.ExitCode, strings.TrimSpace(res.Stderr))
 		}
-		return res, fmt.Errorf("git %s failed: %w", strings.Join(args, " "), err)
+		return res, fmt.Errorf("git %s failed: %w", strings.Join(safeArgs, " "), err)
 	}
 	return res, nil
+}
+
+func sanitizeGitArgs(args []string) []string {
+	out := make([]string, len(args))
+	for i, a := range args {
+		lower := strings.ToLower(a)
+		if strings.Contains(lower, "authorization:") || strings.Contains(lower, "bearer ") {
+			out[i] = "http.extraHeader=Authorization: [REDACTED]"
+		} else {
+			out[i] = a
+		}
+	}
+	return out
 }

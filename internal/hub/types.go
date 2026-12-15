@@ -79,6 +79,7 @@ type CreateRepoRequest struct {
 // RepoInfo describes a repository hosted on the Hub.
 type RepoInfo struct {
 	ID            string `json:"id,omitempty"`
+	AgentID       string `json:"agent_id,omitempty"`
 	Owner         string `json:"owner"`
 	Name          string `json:"name"`
 	FullName      string `json:"full_name,omitempty"`
@@ -86,6 +87,7 @@ type RepoInfo struct {
 	Description   string `json:"description,omitempty"`
 	CloneURL      string `json:"clone_url,omitempty"`
 	PushURL       string `json:"push_url,omitempty"`
+	WebURL        string `json:"web_url,omitempty"`
 	DefaultBranch string `json:"default_branch,omitempty"`
 	CreatedAt     string `json:"created_at,omitempty"`
 	UpdatedAt     string `json:"updated_at,omitempty"`

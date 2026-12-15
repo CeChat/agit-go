@@ -38,3 +38,18 @@ func TestOpenCodeRoundTripAndInstall(t *testing.T) {
 		t.Fatalf("ResumeCommand = %q", rc)
 	}
 }
+
+func TestParse_OpenCodeExportTopLevelInfo(t *testing.T) {
+	raw := []byte(`{"info":{"id":"ses_export_123","directory":"/tmp/proj","title":"Exported Title"},"messages":[{"info":{"role":"user"},"parts":[{"type":"text","text":"hello"}]}]}`)
+	a := opencode.New()
+	sess, err := a.Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse error: %v", err)
+	}
+	if sess.ID != "ses_export_123" || sess.Cwd != "/tmp/proj" || sess.Title != "Exported Title" {
+		t.Fatalf("unexpected session metadata: %+v", sess)
+	}
+	if len(sess.Events) != 1 || sess.Events[0].Text != "hello" {
+		t.Fatalf("unexpected events: %+v", sess.Events)
+	}
+}

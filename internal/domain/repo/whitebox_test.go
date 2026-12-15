@@ -295,7 +295,7 @@ func TestRepo_DetachedHeadWorktreesStatusAndValidation(t *testing.T) {
 	if _, err := infra.RunGit(ctx, r.Dir, nil, "add", "staged.txt"); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(r.Dir, "session", "raw.jsonl"), []byte("modified\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(r.Dir, "LOG"), []byte("modified\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	st, err := r.Status(ctx)

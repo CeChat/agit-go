@@ -2,6 +2,7 @@ package commands
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -139,6 +140,21 @@ func addMergeRemoteCommands(root *cobra.Command, app *App) {
 			client, err := hub.NewClient(infra.HubURL())
 			if err != nil {
 				return exitcode.Wrap(exitcode.Network, err)
+			}
+			if pushRemote == "origin" {
+				if remotes, rerr := rp.Remotes(cmd.Context()); rerr == nil {
+					hasOrigin := false
+					for _, rm := range remotes {
+						if rm.Name == "origin" {
+							hasOrigin = true
+							break
+						}
+					}
+					if !hasOrigin {
+						remoteURL := strings.TrimRight(infra.HubURL(), "/") + "/" + target.Owner + "/" + target.Repo + ".git"
+						_ = rp.AddRemote(cmd.Context(), "origin", remoteURL)
+					}
+				}
 			}
 			if err := client.Push(cmd.Context(), rp.Dir, pushRemote, target.Branch); err != nil {
 				return exitcode.Wrap(exitcode.Network, err)

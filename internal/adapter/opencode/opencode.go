@@ -206,13 +206,17 @@ func (a *Adapter) Parse(raw []byte) (*adapter.Session, error) {
 	// Single JSON object format (e.g. OpenCode exported or storage session JSON).
 	var obj map[string]any
 	if err := json.Unmarshal(trimmed, &obj); err == nil && obj != nil {
-		if id := firstNonEmpty(strVal(obj["id"]), strVal(obj["sessionID"])); id != "" {
+		metaObj := obj
+		if infoObj, ok := obj["info"].(map[string]any); ok && infoObj != nil {
+			metaObj = infoObj
+		}
+		if id := firstNonEmpty(strVal(metaObj["id"]), strVal(metaObj["sessionID"]), strVal(obj["id"]), strVal(obj["sessionID"])); id != "" {
 			sess.ID = id
 		}
-		if cwd := firstNonEmpty(strVal(obj["directory"]), strVal(obj["cwd"])); cwd != "" {
+		if cwd := firstNonEmpty(strVal(metaObj["directory"]), strVal(metaObj["cwd"]), strVal(obj["directory"]), strVal(obj["cwd"])); cwd != "" {
 			sess.Cwd = cwd
 		}
-		if title := strVal(obj["title"]); title != "" {
+		if title := firstNonEmpty(strVal(metaObj["title"]), strVal(obj["title"])); title != "" {
 			sess.Title = title
 		}
 		if msgs, ok := obj["messages"].([]any); ok {

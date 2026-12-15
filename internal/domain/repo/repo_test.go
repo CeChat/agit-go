@@ -75,9 +75,12 @@ func TestRepoLifecycleAndGitOperations(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("meta.Verify(ShowMeta(v1)) = (%v, %v), want (true, nil)", ok, err)
 	}
+	if gotMeta.Layout != meta.LayoutV1 || gotMeta.Line != meta.LineSession || !meta.IsBareID(gotMeta.Session) {
+		t.Fatalf("expected v1 session meta, got: %+v", gotMeta)
+	}
 	gotRaw, err := r.ShowRaw(ctx, "HEAD")
-	if err != nil || string(gotRaw) != string(raw1) {
-		t.Fatalf("ShowRaw = (%q, %v), want %q", string(gotRaw), err, string(raw1))
+	if err != nil || !strings.Contains(string(gotRaw), "Bootstrap project") {
+		t.Fatalf("ShowRaw = (%q, %v), want content containing Bootstrap project", string(gotRaw), err)
 	}
 
 	// Status should be clean after commit.

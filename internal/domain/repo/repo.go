@@ -3,6 +3,7 @@
 package repo
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"github.com/CeChat/agit-go/internal/adapter"
 	"github.com/CeChat/agit-go/internal/domain/meta"
 	"github.com/CeChat/agit-go/internal/domain/storage"
+	"github.com/CeChat/agit-go/internal/domain/transcript"
 	"github.com/CeChat/agit-go/internal/domain/turn"
 	"github.com/CeChat/agit-go/internal/infra"
 )
@@ -114,7 +116,7 @@ type CommitResult struct {
 	NoChange   bool
 }
 
-// CommitSession writes content-addressed session storage and signed metadata,
+// CommitSession writes AgentGit storage layout v1 session files and metadata,
 // stages all changes, creates a Git commit, and optionally creates a tag.
 func (r *Repo) CommitSession(ctx context.Context, opts CommitOptions) (*CommitResult, error) {
 	if opts.Session == nil {
@@ -139,6 +141,13 @@ func (r *Repo) CommitSession(ctx context.Context, opts CommitOptions) (*CommitRe
 	if opts.Meta != nil {
 		m = *opts.Meta
 	}
+	m.Layout = meta.CurrentLayout
+	if m.Line == "" {
+		m.Line = meta.LineSession
+	}
+	if m.Kind == "" {
+		m.Kind = meta.KindTurn
+	}
 	if m.Version == 0 {
 		m.Version = meta.CurrentVersion
 	}
@@ -147,6 +156,11 @@ func (r *Repo) CommitSession(ctx context.Context, opts CommitOptions) (*CommitRe
 	}
 	if m.Runtime == "" {
 		m.Runtime = opts.Session.Runtime
+	}
+	if m.Runtime != "" {
+		if norm, normErr := adapter.Normalize(m.Runtime); normErr == nil {
+			m.Runtime = norm
+		}
 	}
 	if m.Cwd == "" {
 		m.Cwd = opts.Session.Cwd
@@ -166,6 +180,9 @@ func (r *Repo) CommitSession(ctx context.Context, opts CommitOptions) (*CommitRe
 	if m.Branch == "" {
 		m.Branch = branch
 	}
+	if m.Turn == 0 && len(turns) > 0 {
+		m.Turn = len(turns)
+	}
 	m.TurnCount = len(turns)
 	m.EventCount = len(opts.Session.Events)
 	m.HeadTurnHash = headHash
@@ -173,6 +190,19 @@ func (r *Repo) CommitSession(ctx context.Context, opts CommitOptions) (*CommitRe
 		m.CreatedAt = now
 	}
 	m.UpdatedAt = now
+
+	// Establish or inherit the branch's canonical v1 session identity (`agit-` + 40 hex)
+	// before signing so that meta.Sign covers the exact finalized metadata written to disk.
+	if m.IsSessionLine() && !meta.IsBareID(m.Session) {
+		if prevMeta, prevErr := r.ShowMeta(ctx, "HEAD"); prevErr == nil && prevMeta != nil && meta.IsBareID(prevMeta.Session) {
+			m.Session = prevMeta.Session
+		} else if meta.IsBareID(opts.Session.ID) {
+			m.Session = opts.Session.ID
+		} else {
+			rawForHash, _ := storage.PrepareRawLines(opts.Session, opts.Raw, m.Runtime)
+			m.Session = meta.SessionHash(m.Cwd, rawForHash)
+		}
+	}
 
 	if !opts.SkipSign {
 		if err := meta.Sign(&m); err != nil {
@@ -247,6 +277,29 @@ func (r *Repo) CommitSession(ctx context.Context, opts CommitOptions) (*CommitRe
 		Meta:       &m,
 		Manifest:   manifest,
 	}, nil
+}
+
+func sessionHashInput(session *adapter.Session, raw []byte) []byte {
+	if len(raw) > 0 {
+		return raw
+	}
+	if session == nil || len(session.Events) == 0 {
+		return nil
+	}
+	var buf bytes.Buffer
+	for _, ev := range session.Events {
+		cleanEv := adapter.Event{
+			Kind:      ev.Kind,
+			Text:      ev.Text,
+			Timestamp: ev.Timestamp,
+			Paths:     ev.Paths,
+			Tool:      ev.Tool,
+		}
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		_ = enc.Encode(cleanEv)
+	}
+	return buf.Bytes()
 }
 
 // Branches lists local branch names in the repository.
@@ -401,62 +454,168 @@ func (r *Repo) ShowMeta(ctx context.Context, ref string) (*meta.SessionMeta, err
 	return &m, nil
 }
 
-// ShowRaw returns the raw bytes of session/raw.jsonl at the specified Git ref (defaults to HEAD).
+// ShowRaw returns the unwrapped raw JSONL bytes of the session at the specified Git ref
+// (defaults to HEAD), supporting layout v1 (LOG + events/), legacy Go (session/raw.jsonl),
+// and Rust v0 (session/log.jsonl).
 func (r *Repo) ShowRaw(ctx context.Context, ref string) ([]byte, error) {
 	if strings.TrimSpace(ref) == "" {
 		ref = "HEAD"
 	}
-	spec := fmt.Sprintf("%s:%s/%s", ref, storage.SessionDirName, storage.RawFileName)
-	res, err := infra.RunGit(ctx, r.Dir, nil, "show", spec)
+	if m, err := r.ShowMeta(ctx, ref); err == nil && m.EffectiveLayout() == meta.LayoutV1 {
+		if m.IsFileLine() {
+			return nil, nil
+		}
+		return r.materializeV1Raw(ctx, ref)
+	}
+	// Legacy Go format: session/raw.jsonl
+	legacySpec := fmt.Sprintf("%s:%s/%s", ref, storage.SessionDirName, storage.RawFileName)
+	if res, err := infra.RunGit(ctx, r.Dir, nil, "show", legacySpec); err == nil {
+		return []byte(res.Stdout), nil
+	}
+	// Rust v0 format: session/log.jsonl
+	v0Spec := fmt.Sprintf("%s:%s", ref, meta.LegacyLogFile)
+	if res, err := infra.RunGit(ctx, r.Dir, nil, "show", v0Spec); err == nil {
+		return storage.UnwrapLegacyEnvelopes(res.Stdout)
+	}
+	// Fallback: try layout v1 LOG even if meta was absent or unmarked.
+	return r.materializeV1Raw(ctx, ref)
+}
+
+func (r *Repo) materializeV1Raw(ctx context.Context, ref string) ([]byte, error) {
+	logRes, err := infra.RunGit(ctx, r.Dir, nil, "show", fmt.Sprintf("%s:%s", ref, meta.LogFile))
 	if err != nil {
 		return nil, err
 	}
-	return []byte(res.Stdout), nil
+	logIDs, err := storage.ParseSequence(logRes.Stdout)
+	if err != nil {
+		return nil, fmt.Errorf("parse %s:%s: %w", ref, meta.LogFile, err)
+	}
+
+	// Validate VIEW reachability when VIEW is present.
+	if viewRes, err := infra.RunGit(ctx, r.Dir, nil, "show", fmt.Sprintf("%s:%s", ref, meta.ViewFile)); err == nil {
+		viewIDs, err := storage.ParseSequence(viewRes.Stdout)
+		if err != nil {
+			return nil, fmt.Errorf("parse %s:%s: %w", ref, meta.ViewFile, err)
+		}
+		reachable := make(map[string]struct{}, len(logIDs))
+		for _, id := range logIDs {
+			reachable[id] = struct{}{}
+		}
+		for _, id := range viewIDs {
+			if _, ok := reachable[id]; !ok {
+				return nil, fmt.Errorf("VIEW references event %s not reachable from LOG", id)
+			}
+		}
+	}
+
+	cache := make(map[string]*transcript.WireEnvelope, len(logIDs))
+	var rawBuf bytes.Buffer
+	for i, id := range logIDs {
+		env, ok := cache[id]
+		if !ok {
+			relPath, err := meta.EventPath(id)
+			if err != nil {
+				return nil, err
+			}
+			evRes, err := infra.RunGit(ctx, r.Dir, nil, "show", fmt.Sprintf("%s:%s", ref, relPath))
+			if err != nil {
+				return nil, fmt.Errorf("show event %s: %w", id, err)
+			}
+			parsed, err := transcript.ParseWireEnvelopeLine(evRes.Stdout)
+			if err != nil {
+				return nil, fmt.Errorf("parse event %d (%s): %w", i, id, err)
+			}
+			actualID := transcript.CanonicalEventID(evRes.Stdout)
+			if actualID != id {
+				return nil, fmt.Errorf("event %d hash mismatch: expected %s, got %s", i, id, actualID)
+			}
+			cache[id] = parsed
+			env = parsed
+		}
+		rawBuf.Write(env.Content)
+		rawBuf.WriteByte('\n')
+	}
+	return rawBuf.Bytes(), nil
 }
 
-// ShowSession reconstructs the full adapter.Session stored at ref using git show.
+// ShowSession reconstructs the full adapter.Session stored at ref using git show,
+// supporting layout v1, legacy Go manifest format, and Rust v0 format.
 func (r *Repo) ShowSession(ctx context.Context, ref string) (*adapter.Session, error) {
 	if strings.TrimSpace(ref) == "" {
 		ref = "HEAD"
 	}
+
+	m, metaErr := r.ShowMeta(ctx, ref)
+	if metaErr == nil && m != nil && m.EffectiveLayout() == meta.LayoutV1 {
+		if m.IsFileLine() {
+			return &adapter.Session{
+				ID:      m.SessionID,
+				Runtime: m.Runtime,
+				Cwd:     m.Cwd,
+				Title:   m.Title,
+			}, nil
+		}
+		raw, err := r.materializeV1Raw(ctx, ref)
+		if err != nil {
+			return nil, err
+		}
+		return storage.ReconstructSessionFromRaw(raw, m), nil
+	}
+
+	// Legacy Go layout: session/manifest.json + session/events/<64hex>.json
 	manifestSpec := fmt.Sprintf("%s:%s/%s", ref, storage.SessionDirName, storage.ManifestFileName)
-	res, err := infra.RunGit(ctx, r.Dir, nil, "show", manifestSpec)
+	if res, err := infra.RunGit(ctx, r.Dir, nil, "show", manifestSpec); err == nil {
+		var manifest storage.Manifest
+		if err := json.Unmarshal([]byte(res.Stdout), &manifest); err != nil {
+			return nil, fmt.Errorf("parse %s: %w", manifestSpec, err)
+		}
+
+		cache := make(map[string]adapter.Event, len(manifest.EventHashes))
+		events := make([]adapter.Event, 0, len(manifest.EventHashes))
+		for _, h := range manifest.EventHashes {
+			if ev, ok := cache[h]; ok {
+				events = append(events, ev)
+				continue
+			}
+			evSpec := fmt.Sprintf("%s:%s/%s/%s.json", ref, storage.SessionDirName, storage.EventsDirName, h)
+			evRes, err := infra.RunGit(ctx, r.Dir, nil, "show", evSpec)
+			if err != nil {
+				return nil, fmt.Errorf("show event %s: %w", h, err)
+			}
+			var ev adapter.Event
+			if err := json.Unmarshal([]byte(evRes.Stdout), &ev); err != nil {
+				return nil, fmt.Errorf("parse event %s: %w", h, err)
+			}
+			cache[h] = ev
+			events = append(events, ev)
+		}
+
+		return &adapter.Session{
+			ID:      manifest.SessionID,
+			Runtime: manifest.Runtime,
+			Cwd:     manifest.Cwd,
+			Title:   manifest.Title,
+			Model:   manifest.Model,
+			Events:  events,
+		}, nil
+	}
+
+	// Rust v0 layout: session/log.jsonl
+	v0Spec := fmt.Sprintf("%s:%s", ref, meta.LegacyLogFile)
+	if res, err := infra.RunGit(ctx, r.Dir, nil, "show", v0Spec); err == nil {
+		raw, err := storage.UnwrapLegacyEnvelopes(res.Stdout)
+		if err != nil {
+			return nil, fmt.Errorf("parse %s: %w", v0Spec, err)
+		}
+		return storage.ReconstructSessionFromRaw(raw, m), nil
+	}
+
+	// Fallback: layout v1 LOG even if meta.json was missing/unreadable.
+	raw, err := r.materializeV1Raw(ctx, ref)
 	if err != nil {
 		return nil, err
 	}
-	var manifest storage.Manifest
-	if err := json.Unmarshal([]byte(res.Stdout), &manifest); err != nil {
-		return nil, fmt.Errorf("parse %s: %w", manifestSpec, err)
-	}
-
-	cache := make(map[string]adapter.Event, len(manifest.EventHashes))
-	events := make([]adapter.Event, 0, len(manifest.EventHashes))
-	for _, h := range manifest.EventHashes {
-		if ev, ok := cache[h]; ok {
-			events = append(events, ev)
-			continue
-		}
-		evSpec := fmt.Sprintf("%s:%s/%s/%s.json", ref, storage.SessionDirName, storage.EventsDirName, h)
-		evRes, err := infra.RunGit(ctx, r.Dir, nil, "show", evSpec)
-		if err != nil {
-			return nil, fmt.Errorf("show event %s: %w", h, err)
-		}
-		var ev adapter.Event
-		if err := json.Unmarshal([]byte(evRes.Stdout), &ev); err != nil {
-			return nil, fmt.Errorf("parse event %s: %w", h, err)
-		}
-		cache[h] = ev
-		events = append(events, ev)
-	}
-
-	return &adapter.Session{
-		ID:      manifest.SessionID,
-		Runtime: manifest.Runtime,
-		Cwd:     manifest.Cwd,
-		Title:   manifest.Title,
-		Model:   manifest.Model,
-		Events:  events,
-	}, nil
+	return storage.ReconstructSessionFromRaw(raw, m), nil
 }
 
 // BranchDiff combines a turn-level diff and Git diff stat between two refs.

@@ -178,17 +178,21 @@ func TestReadSession_ErrorsTraversalAndRawIntegrity(t *testing.T) {
 	}
 	_ = os.RemoveAll(rawPath)
 
-	// Tampered raw.jsonl detected via manifest.RawSHA256.
+	// Tampered raw.jsonl in legacy Go layout detected via manifest.RawSHA256.
 	repoDir := t.TempDir()
-	sess := &adapter.Session{
-		ID:      "sess-raw-check",
-		Runtime: "omp",
-		Events:  []adapter.Event{{Kind: adapter.EventUserPrompt, Text: "hi"}},
+	legacySessDir := filepath.Join(repoDir, SessionDirName)
+	if err := os.MkdirAll(filepath.Join(legacySessDir, EventsDirName), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := WriteSession(repoDir, sess, []byte("original-raw\n"), nil); err != nil {
-		t.Fatalf("WriteSession: %v", err)
+	legacyMeta, _ := json.Marshal(meta.SessionMeta{Version: 1, SessionID: "sess-raw-check", Runtime: "omp"})
+	if err := os.WriteFile(filepath.Join(legacySessDir, MetaFileName), legacyMeta, 0o644); err != nil {
+		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(repoDir, SessionDirName, RawFileName), []byte("tampered-raw\n"), 0o644); err != nil {
+	legacyManifest, _ := json.Marshal(Manifest{Version: 1, SessionID: "sess-raw-check", Runtime: "omp", RawSHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})
+	if err := os.WriteFile(filepath.Join(legacySessDir, ManifestFileName), legacyManifest, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacySessDir, RawFileName), []byte("tampered-raw\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, _, err := ReadSession(repoDir); err == nil || !strings.Contains(err.Error(), "raw.jsonl hash mismatch") {

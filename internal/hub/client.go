@@ -262,9 +262,28 @@ func (c *Client) CreateRepo(ctx context.Context, req CreateRepoRequest) (*RepoIn
 	if strings.TrimSpace(req.Name) == "" {
 		return nil, errors.New("repository name is required")
 	}
+	wire := struct {
+		Name   string `json:"name"`
+		Owner  string `json:"owner,omitempty"`
+		Public bool   `json:"public"`
+	}{
+		Name:   req.Name,
+		Owner:  req.Owner,
+		Public: strings.EqualFold(strings.TrimSpace(req.Visibility), "public"),
+	}
 	var out RepoInfo
-	if _, _, err := c.doJSON(ctx, http.MethodPost, "/api/agents", req, &out, true); err != nil {
+	if _, _, err := c.doJSON(ctx, http.MethodPost, "/api/agents", wire, &out, true); err != nil {
 		return nil, err
+	}
+	if out.ID == "" && out.AgentID != "" {
+		out.ID = out.AgentID
+	}
+	if out.Visibility == "" {
+		if wire.Public {
+			out.Visibility = "public"
+		} else {
+			out.Visibility = "private"
+		}
 	}
 	return &out, nil
 }

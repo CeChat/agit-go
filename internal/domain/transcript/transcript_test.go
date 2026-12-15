@@ -77,3 +77,65 @@ func TestEnvelopeRoundTripAndDeterministicHash(t *testing.T) {
 		t.Fatalf("SliceSession(1,1) events = %d, want 2", len(slicedSess.Events))
 	}
 }
+
+func TestWireEnvelopeCanonicalizationAndHashes(t *testing.T) {
+	sessionID := "agit-0123456789abcdef0123456789abcdef01234567"
+	// Keys unsorted + HTML characters (<, >, &) that Rust serde_json does NOT escape.
+	raw1 := `{"z":"a<b>c&d","a":1}`
+	raw2 := `{"a":1,"z":"a<b>c&d"}`
+
+	w1, err := WrapLine([]byte(raw1), "claude-code", sessionID)
+	if err != nil {
+		t.Fatalf("WrapLine(raw1): %v", err)
+	}
+	w2, err := WrapLine([]byte(raw2), "claude-code", sessionID)
+	if err != nil {
+		t.Fatalf("WrapLine(raw2): %v", err)
+	}
+	if w1 != w2 {
+		t.Fatalf("canonical wire envelopes differ:\n%s\nvs\n%s", w1, w2)
+	}
+	// Verify exact field order and unescaped HTML chars.
+	wantPrefix := `{"_source":"claude-code","_session_id":"` + sessionID + `","_object_hash":"`
+	if len(w1) < len(wantPrefix) || w1[:len(wantPrefix)] != wantPrefix {
+		t.Fatalf("unexpected wire envelope prefix: %s", w1)
+	}
+	if w1[len(w1)-1] != '\n' {
+		t.Fatalf("wire envelope must end with LF")
+	}
+
+	// Verify strict parse + event ID.
+	env, err := ParseWireEnvelopeLine(w1)
+	if err != nil {
+		t.Fatalf("ParseWireEnvelopeLine: %v", err)
+	}
+	if string(env.Content) != `{"a":1,"z":"a<b>c&d"}` {
+		t.Fatalf("unexpected canonical content: %s", string(env.Content))
+	}
+	evID, err := EventID(w1)
+	if err != nil {
+		t.Fatalf("EventID: %v", err)
+	}
+	if len(evID) != 40 {
+		t.Fatalf("expected 40-char hex event ID, got %q", evID)
+	}
+
+	// Non-canonical whitespace or tampered _object_hash must fail strict parse.
+	if _, err := ParseWireEnvelopeLine(" " + w1); err == nil {
+		t.Fatal("expected non-canonical wire envelope to fail")
+	}
+}
+
+func TestCanonicalizeJSON_SerdeFloatParity(t *testing.T) {
+	// Real OMP session cost field that triggers default serde_json (no float_roundtrip)
+	// 1-ULP rounding: 0.00037000000000000005 -> 0.0003700000000000001.
+	in := []byte(`{"output":0.00037000000000000005,"whole":0.0,"int":42,"tiny":1e-5}`)
+	got, err := CanonicalizeJSON(in)
+	if err != nil {
+		t.Fatalf("CanonicalizeJSON error: %v", err)
+	}
+	want := `{"int":42,"output":0.0003700000000000001,"tiny":1.0e-5,"whole":0.0}`
+	if string(got) != want {
+		t.Fatalf("CanonicalizeJSON mismatch:\n got: %s\nwant: %s", string(got), want)
+	}
+}

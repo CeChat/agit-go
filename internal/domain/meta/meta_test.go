@@ -72,3 +72,60 @@ func TestKeyGenerationSignAndVerify(t *testing.T) {
 		t.Fatalf("Verify tampered meta = true, want false")
 	}
 }
+
+func TestLayoutV1HelpersAndValidation(t *testing.T) {
+	h1 := SessionHash("/w", []byte("hello"))
+	h2 := SessionHash("/w", []byte("hello"))
+	h3 := SessionHash("/other", []byte("hello"))
+	if !IsBareID(h1) {
+		t.Fatalf("SessionHash(%q) is not a valid bare ID", h1)
+	}
+	if h1 != h2 {
+		t.Fatalf("SessionHash not deterministic: %q != %q", h1, h2)
+	}
+	if h1 == h3 {
+		t.Fatalf("SessionHash should vary by cwd")
+	}
+
+	minted := MintSessionID()
+	if !IsBareID(minted) {
+		t.Fatalf("MintSessionID(%q) is not a valid bare ID", minted)
+	}
+
+	evID := "0123456789abcdef0123456789abcdef01234567"
+	p, err := EventPath(evID)
+	if err != nil {
+		t.Fatalf("EventPath: %v", err)
+	}
+	wantPath := "events/0/1/2/3/" + evID
+	if p != wantPath {
+		t.Fatalf("EventPath = %q, want %q", p, wantPath)
+	}
+	if _, err := EventPath("not-a-hex-id"); err == nil {
+		t.Fatal("EventPath expected error for invalid id")
+	}
+
+	// File line validation.
+	fl := NewFileLine()
+	if err := Validate(fl); err != nil {
+		t.Fatalf("Validate(NewFileLine): %v", err)
+	}
+	fl.Session = h1
+	if err := Validate(fl); err == nil {
+		t.Fatal("expected error when file line claims a session")
+	}
+
+	// Session line validation.
+	sl := NewV1(h1, "claude-code", "/workspace")
+	if err := Validate(sl); err != nil {
+		t.Fatalf("Validate(NewV1): %v", err)
+	}
+	slNoRuntime := NewV1(h1, "", "/workspace")
+	if err := Validate(slNoRuntime); err == nil {
+		t.Fatal("expected error when claimed session line has empty runtime")
+	}
+	slBadID := NewV1("not-bare", "claude-code", "/workspace")
+	if err := Validate(slBadID); err == nil {
+		t.Fatal("expected error when session id is not agit-<40hex>")
+	}
+}

@@ -790,7 +790,7 @@ func TestHubRCEdge_ParityCommands(t *testing.T) {
 		if err != nil {
 			t.Fatalf("export --format raw failed: %v", err)
 		}
-		if !strings.Contains(out, `"type":"session"`) {
+		if !strings.Contains(out, `"kind":"user_prompt"`) {
 			t.Fatalf("expected raw JSONL content, got:\n%s", out)
 		}
 
