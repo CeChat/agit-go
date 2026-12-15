@@ -5,7 +5,7 @@
 [![White-box Coverage](https://img.shields.io/badge/coverage-90.9%25-brightgreen)](AGENTS.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**Lossless Git-backed version control, cryptographic provenance, secret scanning, encrypted sharing, cross-runtime resume, MCP server, and Remote Control (`aggo rc`) for AI coding agent sessions — with first-class `omp` (`oh-my-pi`) support.**
+**Lossless Git-backed version control, cryptographic provenance, secret scanning, encrypted sharing, cross-runtime resume, MCP server, and Remote Control (`aggo rc`) for AI coding agent sessions — with first-class `omp` (`oh-my-pi` v19.6.1) support.**
 
 **aggo** is the clean-room Go implementation of [Einsia/agent-git](https://github.com/Einsia/agent-git) (Agent-Git), hosted at `github.com/CeChat/agit-go` and designed for single-binary distribution across Linux, macOS, and Windows (`CGO_ENABLED=0`).
 
@@ -26,7 +26,7 @@ curl -fsSL https://raw.githubusercontent.com/CeChat/agit-go/main/scripts/install
 ```bash
 go install github.com/CeChat/agit-go/cmd/aggo@latest
 # Or pin a specific release:
-go install github.com/CeChat/agit-go/cmd/aggo@v0.3.0
+go install github.com/CeChat/agit-go/cmd/aggo@v0.3.3
 ```
 
 ### Build from Source (`Makefile`)
@@ -51,7 +51,7 @@ aggo upgrade --check
 ```mermaid
 flowchart LR
     subgraph Runtimes["16 Supported Runtimes"]
-        OMP["OMP (oh-my-pi) ★ First-Class"]
+        OMP["OMP (oh-my-pi v19.6.1) ★ First-Class"]
         CORE["Pi · Claude Code · Codex · OpenCode · Gemini CLI"]
         AGY["Antigravity CLI & IDE"]
         EXTRA["Cursor · Claude Desktop · Hermes · OpenClaw · WorkBuddy · Doubao Work · Trae · Trae CN"]
@@ -59,14 +59,14 @@ flowchart LR
 
     subgraph IR["Unified Session IR (internal/adapter)"]
         PARSE["Parse / Render / Install"]
-        SESSION["adapter.Session (Events, Tool Calls, Compactions)"]
+        SESSION["adapter.Session (Events, Tool Calls, Subagents, Compactions)"]
         PARSE <--> SESSION
     end
 
-    subgraph Storage["Git-Backed Storage (internal/domain)"]
+    subgraph Storage["Git-Backed Storage Layout v1 (internal/domain)"]
         TURNS["Turn Splitter & SHA-256 Hash Chain"]
-        CAS["session/events/<sha256>.json + manifest.json + raw.jsonl"]
-        SIG["session/meta.json (Ed25519 Signed)"]
+        CAS["LOG + VIEW + events/a/b/c/d/<40hex> + .gitattributes (serde_json/ryu _object_hash)"]
+        SIG["session/meta.json (layout: v1, Ed25519 Signed)"]
         TURNS --> CAS --> SIG
     end
 
@@ -78,7 +78,7 @@ flowchart LR
     end
 
     subgraph Surfaces["Collaboration & Automation"]
-        HUB["AgentGit Hub (clone / push / pull / fetch)"]
+        HUB["AgentGit Hub (clone / push / pull / fetch · auto-refresh OAuth)"]
         RC["RC Daemon agitd (HTTP + WS + Supervisor + Tunnel)"]
         MCP["MCP Server (aggo mcp · Stdio JSON-RPC 2.0)"]
     end
@@ -94,6 +94,25 @@ flowchart LR
     CORE -. "Supervised RPC" .-> RC
     SIG --> MCP
 ```
+
+---
+
+## Key `v0.3.3` Capabilities & Live Verification
+
+- **Storage Layout v1 (`agent-git.com` Byte-Compatible)**: `aggo` natively writes Rust AgentGit storage layout v1 — `session/meta.json` (`layout: "v1"`, `line`, `kind`, `session: "agit-<40hex>"`), root `LOG`, `VIEW`, `.gitattributes`, and sharded `events/a/b/c/d/<40hex>` canonical `WireEnvelope` objects with `serde_json`/`ryu` (`1e-5` fixed-point threshold) `_object_hash` parity — while preserving backward-compatible reads for Rust v0 (`session/log.jsonl`) and legacy Go (`session/manifest.json`) repositories.
+- **Persistent Hub Login & Automatic Token Refresh**: `aggo login` completes OAuth device-code polling and persists `refresh_token` and `refresh_expires_at` in `~/.agit/credentials.json` (`0600`). Subsequent Hub API and Git smart-HTTP calls proactively refresh tokens within 60 seconds of expiry via `POST /api/auth/refresh`, and automatically rotate and retry once on HTTP `401` or Git auth failures (with mutex and disk-rotation protection).
+- **OMP v19.6.1 Multi-Agent & Full Task Support**: Extracts parallel `task` subagent results and artifact/patch/session paths, recursively discovers nested `<stem>/<AgentId>.jsonl` child sessions via `DiscoverSubSessions()`, tracks `activeLeafId` across off-branch entries, writes the 256-byte Title Slot (`v: 1`, `updatedAt`, `pad`), and parses full message roles (`bashExecution`, `pythonExecution`, `branchSummary`, `compactionSummary`, `fileMention`, `/tan` custom messages, `steering: true` interjections, `redactedThinking`, `anthropicServerTool`, and multimodal blocks).
+
+### Live End-to-End Verification Matrix (`https://agent-git.com`)
+
+The following runtimes have been verified live end-to-end (import, Layout v1 provenance `_object_hash` verification, and Hub push) against `https://agent-git.com`:
+
+| Runtime | Scope Verified Live | Import | Layout v1 Push & Provenance |
+| :--- | :--- | :---: | :---: |
+| **Codex CLI** (`codex`) | Multi-turn agentic sessions & tool calls | Verified | Verified |
+| **OMP CLI** (`omp`) | v19.6.1 multi-agent parent + parallel `task` subagent child sessions | Verified | Verified |
+| **Pi CLI** (`pi`) | Branching JSONL sessions & high-precision cost/timing floats | Verified | Verified |
+| **OpenCode CLI** (`opencode`) | Exported JSON transcripts (`info` metadata + turns) | Verified | Verified |
 
 ---
 
@@ -147,7 +166,7 @@ make build
 # Initialize a local session repo and bind the current working directory
 ./aggo init cechat/demo --auto-save
 
-# Discover native OMP sessions on disk
+# Discover native OMP sessions (including nested multi-agent sub-sessions) on disk
 ./aggo import --from omp
 
 # Adopt a session by ID and record its initial signed commit
@@ -157,7 +176,7 @@ make build
 ./aggo commit -m "finished refactoring parser"
 ```
 
-### 4. Inspect, Fork, Scan, Redact, and Cross-Runtime Resume
+### 4. Inspect, Fork, Scan, Redact, Push, and Cross-Runtime Resume
 
 ```bash
 # Browse commit timeline, transcript, and turn-by-turn activity
@@ -172,6 +191,10 @@ make build
 # Scan for leaked credentials (exit code 7 on --fail) and export redacted Markdown
 ./aggo scan cechat/demo@main --fail
 ./aggo export cechat/demo@main --format markdown --redact -o session.md
+
+# Sign in to AgentGit Hub (persists refresh_token for automatic rolling renewal) and push
+./aggo login
+./aggo push cechat/demo@main
 
 # Encrypt into a WebCrypto-compatible AES-256-GCM envelope for zero-knowledge sharing
 ./aggo share cechat/demo@main -o shared.enc.json
@@ -206,11 +229,11 @@ Every CI and Release run validates:
 
 | Guide | What You'll Find |
 | :--- | :--- |
-| **[`docs/architecture.md`](docs/architecture.md)** | Layered package architecture, content-addressed Git storage (`session/meta.json`, Ed25519 signing, `events/`), SHA-256 turn hash chain, cross-runtime IR conversion pipeline, and CI/Release pipeline. |
-| **[`docs/omp-guide.md`](docs/omp-guide.md)** | Deep dive into `omp` (`oh-my-pi`): `OMP_PROFILE` resolution, 256-byte `title` slot + `id`/`parentId` tree reconstruction, `agit-hook.mjs` auto-save lifecycle, and `aggo rc` supervision. |
-| **[`docs/commands.md`](docs/commands.md)** | Complete CLI command reference across all 7 command groups (including `aggo upgrade --check`), global flags, semantic exit codes (`0`..`8`), and `--json` envelope examples. |
+| **[`docs/architecture.md`](docs/architecture.md)** | Layered package architecture, Storage Layout v1 (`session/meta.json`, `LOG`, `VIEW`, `events/a/b/c/d/<40hex>`, `.gitattributes`, `serde_json`/`ryu` `_object_hash` parity), Hub rolling token refresh, SHA-256 turn hash chain, cross-runtime IR pipeline, and CI/Release pipeline. |
+| **[`docs/omp-guide.md`](docs/omp-guide.md)** | Deep dive into `omp` (`oh-my-pi` v19.6.1): `OMP_PROFILE` & CWD bucket encoding, 256-byte `title` slot (`v: 1`), `activeLeafId` off-branch tracking, parallel `task` subagent & recursive `<stem>/<AgentId>.jsonl` discovery, full message roles, `agit-hook.mjs` auto-save lifecycle, and `aggo rc` supervision. |
+| **[`docs/commands.md`](docs/commands.md)** | Complete CLI command reference across all 7 command groups (including `aggo login` auto-refresh and `aggo upgrade --check`), global flags, semantic exit codes (`0`..`8`), and `--json` envelope examples. |
 | **[`docs/privacy-and-rc.md`](docs/privacy-and-rc.md)** | Secret scanner + Shannon entropy + encrypted vault + redactor + fail-closed policy pipeline, WebCrypto AES-256-GCM envelope format, and `agitd` RC daemon + `PermissionMode` strictness ladder. |
-| **[`AGENTS.md`](AGENTS.md)** | Authoritative handbook for AI coding agents working on or with `aggo` (`github.com/CeChat/agit-go`) — P0 security invariants, `Makefile` targets, MCP tools, CI/Release matrix, extension checklists. |
+| **[`AGENTS.md`](AGENTS.md)** | Authoritative handbook for AI coding agents working on or with `aggo` (`github.com/CeChat/agit-go`) — P0 security invariants, Layout v1 & Hub refresh rules, `Makefile` targets, MCP tools, OMP v19.6.1 invariants, and extension checklists. |
 | **[`agent.md`](agent.md)** | Concise quick-start entry point for AI agents pointing into `AGENTS.md`. |
 
 ---

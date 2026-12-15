@@ -34,13 +34,14 @@ func TestOMPMetadataLocateAndInspectEdgeCases(t *testing.T) {
 		t.Fatalf("CwdSlug(\"\") = %q", CwdSlug(""))
 	}
 
-	agentDir := t.TempDir()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
 	t.Setenv("OMP_PROFILE", "")
 	t.Setenv("OMP_SESSION_DIR", "")
 	t.Setenv("PI_CODING_AGENT_SESSION_DIR", "")
-	t.Setenv("PI_CODING_AGENT_DIR", agentDir)
+	t.Setenv("PI_CODING_AGENT_DIR", "")
 
-	sessDir := filepath.Join(agentDir, "sessions", "--work--")
+	sessDir := filepath.Join(home, ".omp", "agent", "sessions", "--work--")
 	if err := os.MkdirAll(sessDir, 0o755); err != nil {
 		t.Fatal(err)
 	}

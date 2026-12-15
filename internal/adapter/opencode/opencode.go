@@ -140,9 +140,13 @@ func (a *Adapter) Discover() ([]adapter.SessionRef, error) {
 			return nil
 		})
 	}
-	sort.Slice(refs, func(i, j int) bool {
-		return refs[i].UpdatedAt > refs[j].UpdatedAt
-	})
+	if dbRefs, err := discoverSQLite(dataDir); err == nil && len(dbRefs) > 0 {
+		refs = mergeSessionRefs(refs, dbRefs)
+	} else {
+		sort.Slice(refs, func(i, j int) bool {
+			return refs[i].UpdatedAt > refs[j].UpdatedAt
+		})
+	}
 	return refs, nil
 }
 
@@ -204,8 +208,15 @@ func (a *Adapter) Parse(raw []byte) (*adapter.Session, error) {
 	}
 
 	// Single JSON object format (e.g. OpenCode exported or storage session JSON).
+	// Strip any leading CLI banner such as "Exporting session: <id>\n" before '{'.
+	candidate := trimmed
+	if len(candidate) > 0 && candidate[0] != '{' {
+		if stripped := stripJSONPrefix(candidate, '{'); len(stripped) > 0 && stripped[0] == '{' {
+			candidate = stripped
+		}
+	}
 	var obj map[string]any
-	if err := json.Unmarshal(trimmed, &obj); err == nil && obj != nil {
+	if err := json.Unmarshal(candidate, &obj); err == nil && obj != nil {
 		metaObj := obj
 		if infoObj, ok := obj["info"].(map[string]any); ok && infoObj != nil {
 			metaObj = infoObj
@@ -283,6 +294,11 @@ func parseMessageObj(m map[string]any, ln *int) []adapter.Event {
 		if role == "" {
 			role = strVal(info["role"])
 		}
+		if ts == "" {
+			if tmap, ok := info["time"].(map[string]any); ok {
+				ts = numMillisToRFC3339(tmap["created"])
+			}
+		}
 	}
 
 	var out []adapter.Event
@@ -303,6 +319,10 @@ func parseMessageObj(m map[string]any, ln *int) []adapter.Event {
 					kind = adapter.EventUserPrompt
 				}
 				out = append(out, adapter.Event{Kind: kind, Text: txt, Timestamp: ts, Line: ln})
+			case "reasoning":
+				if txt := strVal(p["text"]); strings.TrimSpace(txt) != "" {
+					out = append(out, adapter.Event{Kind: adapter.EventOther, Text: txt, Timestamp: ts, Line: ln})
+				}
 			case "tool", "tool-invocation", "tool_use":
 				toolName := firstNonEmpty(strVal(p["tool"]), strVal(p["name"]), "unknown")
 				var argStr string
@@ -315,7 +335,7 @@ func parseMessageObj(m map[string]any, ln *int) []adapter.Event {
 				}
 				out = append(out, adapter.Event{Kind: adapter.EventToolUse, Tool: toolName, Text: argStr, Timestamp: ts, Line: ln})
 				if state, ok := p["state"].(map[string]any); ok {
-					if outTxt := strVal(state["output"]); outTxt != "" {
+					if outTxt := firstNonEmpty(strVal(state["output"]), strVal(state["error"])); outTxt != "" {
 						out = append(out, adapter.Event{Kind: adapter.EventToolResult, Tool: toolName, Text: outTxt, Timestamp: ts, Line: ln})
 					}
 				}

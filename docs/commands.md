@@ -1,6 +1,6 @@
 # aggo CLI Command Reference
 
-Complete reference for **aggo** (`v0.3.0-go`, Go module `github.com/CeChat/agit-go`), organized by command group as registered in `internal/commands/`.
+Complete reference for **aggo** (`v0.3.3`, Go module `github.com/CeChat/agit-go`), organized by command group as registered in `internal/commands/`.
 
 ---
 
@@ -16,7 +16,7 @@ All commands accept these persistent flags:
 | `--quiet` | `-q` | Suppress non-essential output (`AGIT_QUIET=1`). |
 | `--tui` | — | Force interactive terminal UI (`AGIT_TUI=1`). |
 | `--no-tui` | — | Disable interactive terminal UI (`AGIT_TUI=0`). |
-| `--version` | `-v` | Print CLI version (`0.3.0-go`). |
+| `--version` | `-v` | Print CLI version (e.g. `v0.3.3` on release builds). |
 
 ### Target Ref Syntax (`[owner/repo@ref]`)
 
@@ -34,9 +34,9 @@ Running bare `aggo` with no subcommand opens the interactive session picker (or 
 
 | Command | Flags | Description |
 | :--- | :--- | :--- |
-| `aggo login` | `--hub <url>`, `--token <tok>`, `--user <name>` | Sign in to AgentGit Hub via OAuth device flow, or store an explicit access token in `$AGIT_HOME/credentials.json`. |
+| `aggo login` | `--hub <url>`, `--token <tok>`, `--user <name>` | Sign in to AgentGit Hub via OAuth device-code flow (polling `authorization_pending` until browser approval) or store an explicit access token. Persists `access_token`, `refresh_token`, and `refresh_expires_at` in `$AGIT_HOME/credentials.json` (`0600`) for automatic rolling renewal via `POST /api/auth/refresh` (proactively within 60s of expiry and automatically on HTTP `401` or Git auth failures). |
 | `aggo logout` | `--hub <url>` | Remove stored credentials for the Hub URL. |
-| `aggo whoami` | `--check` | Show local signed-in identity; `--check` verifies credentials live against Hub. |
+| `aggo whoami` | `--check` | Show local signed-in identity; `--check` verifies credentials live against Hub (refreshing automatically when needed). |
 | `aggo config [key] [value]` | — | List all config values, read one key, or set a key (`hub.url`, `default.runtime`, `default.repo`, `auto_push`, or custom keys). |
 
 ---
@@ -45,9 +45,9 @@ Running bare `aggo` with no subcommand opens the interactive session picker (or 
 
 | Command | Flags | Description |
 | :--- | :--- | :--- |
-| `aggo init <owner/repo>` | `-b, --branch <name>` (default `main`), `--auto-save` | Initialize a local Git-backed AgentGit repository in `$AGIT_HOME/repos/<owner>/<repo>` and bind the current directory. |
+| `aggo init <owner/repo>` | `-b, --branch <name>` (default `main`), `--auto-save` | Initialize a local Git-backed AgentGit repository (Storage Layout v1) in `$AGIT_HOME/repos/<owner>/<repo>` and bind the current directory. |
 | `aggo on` / `aggo off` | — | Enable or disable automatic session saving for the bound workspace in the current directory. |
-| `aggo clone <owner/repo>` | — | Clone an AgentGit repository from Hub into local storage. |
+| `aggo clone <owner/repo>` | — | Clone an AgentGit repository from Hub into local storage (with automatic token refresh on auth failure). |
 | `aggo repo list` | — | List all local AgentGit repositories under `$AGIT_HOME/repos/`. |
 | `aggo repo path <owner/repo>` | — | Print the local filesystem path for a repository. |
 | `aggo repo create <owner/repo>` | — | Create a repository on local/remote Hub. |
@@ -69,8 +69,8 @@ Running bare `aggo` with no subcommand opens the interactive session picker (or 
 
 | Command | Flags | Description |
 | :--- | :--- | :--- |
-| `aggo import [session-id]` | `--from <rt>`, `--onto <ref>`, `--path <file>`, `-m, --message <msg>`, `--link-only` | Without `session-id`, discovers native sessions on disk. With `session-id` (or `--path`), adopts the session and records its initial signed commit (unless `--link-only`). |
-| `aggo commit [owner/repo@branch]` | `-m, --message <msg>`, `--tag <name>`, `--session <id>` | Re-reads the adopted session's native transcript and writes a new signed commit (with optional Git tag). |
+| `aggo import [session-id]` | `--from <rt>`, `--onto <ref>`, `--path <file>`, `-m, --message <msg>`, `--link-only` | Without `session-id`, discovers native sessions on disk (including nested OMP v19.6.1 multi-agent sub-sessions). With `session-id` (or `--path`), adopts the session and writes a signed Storage Layout v1 commit (unless `--link-only`). |
+| `aggo commit [owner/repo@branch]` | `-m, --message <msg>`, `--tag <name>`, `--session <id>` | Re-reads the adopted session's native transcript and writes a new signed Layout v1 commit (with optional Git tag). |
 | `aggo status [owner/repo]` | — | Show adopted session links and Git repository branch/clean status. |
 | `aggo branch [owner/repo] [new-branch]` | `-d, --delete <branch>` | List branches, create & switch to a new branch, or delete a branch. |
 | `aggo switch <branch> [owner/repo]` | — | Switch the active branch of an AgentGit repository. |
@@ -110,8 +110,8 @@ Running bare `aggo` with no subcommand opens the interactive session picker (or 
 | `aggo revert <commit-ref> [owner/repo@target]` | — | Create a revert commit for `<commit-ref>` on the target branch. |
 | `aggo pr list [owner/repo]` | — | List pull requests on Hub for a session repository. |
 | `aggo pr create <source-branch> [owner/repo@target]` | — | Create a pull request between two session branches on Hub. |
-| `aggo push [owner/repo@branch]` | `--remote <name>` (default `origin`) | Push a saved session branch to remote Hub. |
-| `aggo fetch [owner/repo]` | `--remote <name>` (default `origin`) | Fetch updates from remote Hub. |
+| `aggo push [owner/repo@branch]` | `--remote <name>` (default `origin`) | Push a saved Layout v1 session branch to remote Hub; auto-configures `origin` when missing, refreshes expired tokens automatically, and redacts `Authorization: Bearer` headers on transport errors. |
+| `aggo fetch [owner/repo]` | `--remote <name>` (default `origin`) | Fetch updates from remote Hub (with automatic token refresh on auth failure). |
 | `aggo pull [owner/repo@branch]` | `--remote <name>` (default `origin`) | Fetch and merge updates from remote Hub into the target branch. |
 
 ---
@@ -146,7 +146,7 @@ Running bare `aggo` with no subcommand opens the interactive session picker (or 
 
 ### Checking for Updates (`aggo upgrade --check`)
 
-`aggo upgrade --check` queries the GitHub Releases API (`https://api.github.com/repos/CeChat/agit-go/releases/latest` by default) to report whether a newer static release is available, alongside the one-line installer (`curl -fsSL https://raw.githubusercontent.com/CeChat/agit-go/main/scripts/install.sh | sh`) and `go install github.com/CeChat/agit-go/cmd/aggo@latest` (or `@v0.3.0`) commands.
+`aggo upgrade --check` queries the GitHub Releases API (`https://api.github.com/repos/CeChat/agit-go/releases/latest` by default) to report whether a newer static release is available, alongside the one-line installer (`curl -fsSL https://raw.githubusercontent.com/CeChat/agit-go/main/scripts/install.sh | sh`) and `go install github.com/CeChat/agit-go/cmd/aggo@latest` (or `@v0.3.3`) commands.
 
 - **`AGIT_UPGRADE_API_URL`**: Set this environment variable to point `aggo upgrade --check` at a custom GitHub Releases API endpoint, internal mirror, or local test server.
 
@@ -193,8 +193,8 @@ AGIT_UPGRADE_API_URL=http://127.0.0.1:8080/releases/latest aggo upgrade --check 
       {
         "session_id": "omp-sess-001",
         "runtime": "omp",
-        "native_path": "/home/alice/.omp/agent/sessions/--home-alice-demo--/2026-12-15_omp-sess-001.jsonl",
-        "cwd": "/home/alice/demo",
+        "native_path": "/home/alice/.omp/agent/sessions/-src-demo/2026-12-15_omp-sess-001.jsonl",
+        "cwd": "/home/alice/src/demo",
         "owner": "cechat",
         "repo": "demo",
         "branch": "main",

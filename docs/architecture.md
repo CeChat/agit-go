@@ -1,6 +1,6 @@
 # aggo Architecture Guide
 
-This document details the internal architecture of **aggo** (`github.com/CeChat/agit-go`), the Go implementation of Agent-Git: its strict layered package design, content-addressed Git storage layout, deterministic SHA-256 turn hash chain, cross-runtime Intermediate Representation (IR) pipeline, and CI/Release build and verification pipeline.
+This document details the internal architecture of **aggo** (`v0.3.3`, `github.com/CeChat/agit-go`), the Go implementation of Agent-Git: its strict layered package design, `agent-git.com` byte-compatible Storage Layout v1, persistent Hub OAuth rolling token refresh, deterministic SHA-256 turn hash chain, cross-runtime Intermediate Representation (IR) pipeline, and CI/Release build and verification pipeline.
 
 ---
 
@@ -22,7 +22,7 @@ flowchart TB
     end
 
     subgraph Services["Protocol & Remote Services"]
-        HUB["internal/hub (Hub HTTP API + Git Transport)"]
+        HUB["internal/hub (Hub HTTP API + Auto-Refresh + Git Transport)"]
         MCP["internal/mcp (Stdio JSON-RPC 2.0 Server)"]
         RC["internal/rc (agitd HTTP/WS Daemon, Supervisor, Harness, Tunnel)"]
         PROTO["internal/protocol (RC Wire Types & PermissionMode)"]
@@ -30,7 +30,7 @@ flowchart TB
 
     subgraph Domain["Pure Domain Layer (Zero stdout/stderr)"]
         REPO["domain/repo (Git-backed Session Operations)"]
-        STOR["domain/storage (Content-Addressed v1 Layout)"]
+        STOR["domain/storage (Layout v1 Writer + v0/Legacy Reader)"]
         META["domain/meta (SessionMeta + Ed25519 Signing)"]
         TURN["domain/turn (Turn Splitting + SHA-256 Chain + Diff)"]
         INST["domain/install (Same-Runtime vs Cross-Runtime Install)"]
@@ -40,7 +40,7 @@ flowchart TB
 
     subgraph Adapters["Runtime Adapter Layer"]
         REG["internal/adapter (Session IR + Global Registry)"]
-        ALL["internal/adapter/all (16 Registered Adapters)"]
+        ALL["internal/adapter/all (16 Registered Adapters, OMP v19.6.1)"]
     end
 
     subgraph Infra["Infrastructure Layer"]
@@ -83,7 +83,7 @@ flowchart TB
 - **Single-source Git abstraction**: All Git invocations route through `internal/infra/git.go` and per-repository locking in `internal/infra/lock.go`.
 - **Isolated local state**: All persistent state lives under `$AGIT_HOME` (default `~/.agit`):
   - `$AGIT_HOME/config.json` — user config (`hub.url`, `default.runtime`, `default.repo`, `auto_push`)
-  - `$AGIT_HOME/credentials.json` — Hub access tokens (`0600`)
+  - `$AGIT_HOME/credentials.json` — Hub `access_token`, `refresh_token`, `expires_at`, and `refresh_expires_at` (`0600`)
   - `$AGIT_HOME/keys/signing.key` — machine Ed25519 private seed (`0600`)
   - `$AGIT_HOME/keys/vault.key` — local AES-256 vault device key (`0600`)
   - `$AGIT_HOME/secret-vault.json` — encrypted low-entropy secret dictionary (authenticated with `vaultAAD` and PBKDF2-HMAC-SHA256)
@@ -93,33 +93,40 @@ flowchart TB
 
 ---
 
-## 2. Content-Addressed Git Storage Layout
+## 2. Storage Layout v1 (`agent-git.com` Byte-Compatible)
 
-Each AgentGit repository (`$AGIT_HOME/repos/<owner>/<repo>/`) is a standard Git repository whose working tree contains a `session/` directory written atomically by `internal/domain/storage/storage.go` (layout version `1`).
+Each AgentGit repository (`$AGIT_HOME/repos/<owner>/<repo>/`) is a standard Git repository written natively in **Rust AgentGit Storage Layout v1** by `internal/domain/storage/storage.go`, while preserving read-only backward compatibility with Rust v0 (`session/log.jsonl`) and legacy Go (`session/manifest.json` + `session/events/<64hex>.json` + `session/raw.jsonl`) repositories.
 
 ```mermaid
 flowchart TD
     REPO["$AGIT_HOME/repos/<owner>/<repo>/ (Git Repository)"]
     REPO --> GIT[".git/ (Branches, Tags, Commits, Worktrees, Remotes)"]
-    REPO --> SDIR["session/ (Tracked Snapshot Tree)"]
+    REPO --> ATTRS[".gitattributes (Managed v1: -text -merge on LOG/VIEW, -text -merge -diff on events/**)"]
+    REPO --> LOG["LOG (Ordered 40-Hex Event IDs, LF-Terminated)"]
+    REPO --> VIEW["VIEW (Resume Subset of 40-Hex Event IDs, LF-Terminated)"]
+    REPO --> SDIR["session/"]
+    REPO --> EDIR["events/ (4-Level Sharded Content-Addressed Store)"]
 
-    SDIR --> META["session/meta.json (Version, SessionID, Runtime, TurnCount, HeadTurnHash, PublicKey, Signature)"]
-    SDIR --> MANI["session/manifest.json (Ordered EventHashes[], RawSHA256, HeadHash, Model)"]
-    SDIR --> RAW["session/raw.jsonl (Verbatim Native Transcript Bytes)"]
-    SDIR --> EDIR["session/events/ (Content-Addressed Immutable Objects)"]
-
-    EDIR --> E1["<sha256_1>.json (Canonical adapter.Event without Line)"]
-    EDIR --> E2["<sha256_2>.json (Canonical adapter.Event without Line)"]
-    EDIR --> EN["<sha256_n>.json (Deduplicated Across Commits)"]
+    SDIR --> META["session/meta.json (layout: 'v1', line, kind, session: 'agit-<40hex>', Ed25519 Signed)"]
+    EDIR --> E1["events/a/b/c/d/<40hex> (Canonical Single-Line WireEnvelope + LF)"]
 
     KEY["$AGIT_HOME/keys/signing.key (Ed25519 Seed, 0600)"] -. "meta.Sign() / meta.Verify()" .-> META
 ```
 
-### Cryptographic Provenance & Fail-Closed Read Verification (`internal/domain/meta`, `internal/domain/storage`)
+### Canonical Wire Format & `_object_hash` Parity (`internal/domain/transcript/transcript.go`)
 
-1. On first commit (or `aggo doctor`), `meta.LoadOrGenerateKey()` creates a per-machine Ed25519 key pair and saves the hex-encoded 32-byte seed to `$AGIT_HOME/keys/signing.key` with `0600` permissions.
-2. `meta.Sign()` sets `PublicKey` (standard base64 of the 32-byte Ed25519 public key), clears `Signature`, marshals `SessionMeta` to deterministic JSON, signs the bytes, and writes `Signature` (standard base64 of the 64-byte signature).
-3. On read (`storage.ReadSession`), every hash in `manifest.EventHashes` is validated as an exact **64-character lowercase hex** digest (blocking path traversal), every event file in `session/events/<hash>.json` is re-hashed via `transcript.HashEvent(ev)` against its expected filename hash, and `session/raw.jsonl` is verified against `manifest.RawSHA256` — detecting any silent corruption or tampering.
+1. **Sharded `WireEnvelope` objects (`events/a/b/c/d/<40hex>`)**: Each event object is stored as a single compact JSON line + LF with fixed field order (`_source`, `_session_id`, `_object_hash`, `content`) so bytes remain identical across commits and machines.
+2. **Rust `serde_json`/`ryu` float canonicalization**: `transcript.CanonicalizeJSON` reproduces default Rust `serde_json` (`f64_from_parts`) and `ryu` formatting — including the `1e-5` fixed-point lower bound (formatting e.g. `5.6832e-5` as `0.000056832`) and lexicographically sorted object keys without HTML escaping — ensuring byte-identical `_object_hash` verification against `https://agent-git.com` even on high-precision cost and timing floats.
+3. **Managed `.gitattributes` byte stability**: `storage.EnsureAttributes` writes managed `# agit:storage-v1` blocks marking `LOG`, `VIEW`, and `events/**` as `-text -merge` (`-diff` on `events/**`) while preserving unrelated user rules so Git never alters line endings or auto-merges content-addressed objects.
+4. **Cryptographic provenance & fail-closed reads**:
+   - On first commit (or `aggo doctor`), `meta.LoadOrGenerateKey()` creates a per-machine Ed25519 key pair in `$AGIT_HOME/keys/signing.key` (`0600`), and `meta.Sign()` signs `session/meta.json`.
+   - `storage.ReadSession` detects layout v1 (`layout: "v1"`), validates every `LOG`/`VIEW` line as an exact 40-char lowercase hex ID, and loads `events/a/b/c/d/<40hex>`. For legacy repositories, it falls back seamlessly to legacy Go (`manifest.EventHashes` 64-char hex validation + re-hash + `RawSHA256` verification) or Rust v0 (`session/log.jsonl`).
+
+### Hub Authentication & Rolling Token Refresh (`internal/hub`, `internal/infra/credentials.go`)
+
+- **Device-code login persistence**: `aggo login` polls `POST /api/auth/device/token` on `authorization_pending` according to the server `interval`, parses `access_expires_at` / `expires_at` / `expires_in`, and persists `access_token`, `refresh_token`, and `refresh_expires_at` to `$AGIT_HOME/credentials.json` (`0600`).
+- **Proactive & reactive auto-refresh**: Before authenticated Hub API or Git smart-HTTP calls, `hub.Client` checks `Credential.NeedsRefresh(now, 60s)` and proactively calls `POST /api/auth/refresh`. On HTTP `401` or Git smart-HTTP authentication errors (`push`, `fetch`, `clone`), it automatically rotates the token pair and retries once.
+- **Concurrency & transport safety**: Refreshes are serialized via `refreshMu`, check disk first to adopt tokens already rotated by a sibling process (preventing replay of single-use refresh tokens), and redact `Authorization: Bearer` headers from Git subprocess error output.
 
 ---
 
@@ -145,7 +152,7 @@ flowchart LR
     subgraph Chain["Deterministic SHA-256 Hash Chain"]
         H1["Turn #1 Hash: H1 = SHA256(parent='', events)"]
         H2["Turn #2 Hash: H2 = SHA256(parent=H1, events)"]
-        HEAD["HeadTurnHash = H2 (Stored in meta.json & manifest.json)"]
+        HEAD["HeadTurnHash = H2 (Stored in session/meta.json)"]
     end
 
     EV0 --> C1
@@ -176,10 +183,10 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    SRC["Source Native Transcript (e.g. OMP, Claude Code, Codex, Pi)"]
+    SRC["Source Native Transcript (e.g. OMP, Claude Code, Codex, Pi, OpenCode)"]
     PARSE["Source Adapter.Parse(raw)"]
     IR["Unified adapter.Session IR (ID, Runtime, Cwd, Title, Model, Events[])"]
-    STORE["Git Storage (session/events/ + session/raw.jsonl + session/meta.json)"]
+    STORE["Git Storage Layout v1 (LOG + VIEW + events/a/b/c/d/<40hex> + session/meta.json)"]
 
     SRC --> PARSE --> IR --> STORE
 
@@ -187,7 +194,7 @@ flowchart TD
     STORE --> RESUME
     RESUME --> CHECK{"sourceRuntime == targetRuntime AND len(raw) > 0?"}
 
-    CHECK -- "Yes (Lossless Fast Path)" --> PASSTHROUGH["Write session/raw.jsonl Verbatim into Target Native Store"]
+    CHECK -- "Yes (Lossless Fast Path)" --> PASSTHROUGH["Write Native Transcript Verbatim into Target Native Store"]
     CHECK -- "No (Cross-Runtime Path)" --> CAP{"target.Capabilities().CanRender?"}
     CAP -- "Yes" --> RENDER["Target Adapter.Render(Session IR) -> Native Format"]
     CAP -- "No" --> ERR["Error: Target Runtime Cannot Render"]
@@ -204,9 +211,9 @@ flowchart TD
 | `user_prompt` | Primary user prompt (starts a new `Turn`) | Yes |
 | `user_interjection` | Mid-turn user steering / interjection | Yes |
 | `assistant_reply` | Assistant natural-language response | Yes |
-| `tool_use` | Non-edit tool invocation (e.g. bash, grep, read) | Yes |
+| `tool_use` | Non-edit tool invocation (e.g. bash, grep, read, `task` subagent) | Yes |
 | `file_edit` | File-mutating tool invocation (`edit`, `write`, `apply_patch`, etc.) | Yes |
-| `tool_result` | Output returned by a tool call | Yes |
+| `tool_result` | Output returned by a tool call (incl. `task` subagent summaries & paths) | Yes |
 | `compact_summary` | Context compaction or branch summary | Yes |
 | `compact_filtered` | Filtered compaction marker | Yes |
 | `turn_end` | Turn boundary bookkeeping marker | Skipped |

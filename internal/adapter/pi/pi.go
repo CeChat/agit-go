@@ -133,6 +133,9 @@ func (a *Adapter) Discover() ([]adapter.SessionRef, error) {
 		if err != nil {
 			abs = path
 		}
+		if isUnderOMPHome(abs) {
+			return
+		}
 		if _, ok := seen[abs]; ok {
 			return
 		}
@@ -217,7 +220,7 @@ func inspectFile(path string) (adapter.SessionRef, bool) {
 	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	var id, cwd, title, preview string
 	var foundHdr bool
-	for n := 0; sc.Scan() && n < 30; n++ {
+	for n := 0; sc.Scan() && n < 40; n++ {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" {
 			continue
@@ -225,6 +228,9 @@ func inspectFile(path string) (adapter.SessionRef, bool) {
 		var rec map[string]any
 		if json.Unmarshal([]byte(line), &rec) != nil {
 			continue
+		}
+		if isOMPRecordSignature(rec) {
+			return adapter.SessionRef{}, false
 		}
 		switch strVal(rec["type"]) {
 		case "session":
@@ -501,6 +507,25 @@ func (a *Adapter) Render(session *adapter.Session) ([]byte, error) {
 	}
 
 	var prevID, lastCallID string
+	type pendingCall struct {
+		id   string
+		tool string
+	}
+	var pendingCalls []pendingCall
+	popCallID := func(toolName string) string {
+		for i, pc := range pendingCalls {
+			if toolName == "" || pc.tool == toolName {
+				pendingCalls = append(pendingCalls[:i], pendingCalls[i+1:]...)
+				return pc.id
+			}
+		}
+		if len(pendingCalls) > 0 {
+			id := pendingCalls[0].id
+			pendingCalls = pendingCalls[1:]
+			return id
+		}
+		return lastCallID
+	}
 	nodeIdx := 0
 	if session.Title != "" {
 		nodeIdx++
@@ -561,11 +586,13 @@ func (a *Adapter) Render(session *adapter.Session) ([]byte, error) {
 		case adapter.EventToolUse, adapter.EventFileEdit:
 			nodeIdx++
 			id := fmt.Sprintf("n%06d", nodeIdx)
-			lastCallID = fmt.Sprintf("call_%06d", nodeIdx)
+			callID := fmt.Sprintf("call_%06d", nodeIdx)
+			lastCallID = callID
 			toolName := ev.Tool
 			if toolName == "" {
 				toolName = "unknown"
 			}
+			pendingCalls = append(pendingCalls, pendingCall{id: callID, tool: toolName})
 			var args any = map[string]any{}
 			if ev.Text != "" {
 				var m map[string]any
@@ -595,7 +622,7 @@ func (a *Adapter) Render(session *adapter.Session) ([]byte, error) {
 		case adapter.EventToolResult:
 			nodeIdx++
 			id := fmt.Sprintf("n%06d", nodeIdx)
-			callID := lastCallID
+			callID := popCallID(ev.Tool)
 			if callID == "" {
 				callID = fmt.Sprintf("call_%06d", nodeIdx)
 			}
@@ -803,4 +830,74 @@ func sanitizeFilenameID(id string) string {
 		return "session"
 	}
 	return s
+}
+
+// isOMPRecordSignature reports whether a JSONL record carries an OMP-exclusive
+// signature so Pi does not claim OMP transcripts inside shared PI_CODING_AGENT_*
+// directories.
+func isOMPRecordSignature(rec map[string]any) bool {
+	if rec == nil {
+		return false
+	}
+	if _, ok := rec["activeLeafId"]; ok {
+		return true
+	}
+	switch strVal(rec["type"]) {
+	case "title", "title_change", "session_init", "service_tier_change",
+		"model_usage", "model_preset", "sampling_change", "mode_change",
+		"reset_boundary", "ttsr_injection", "credential_pin":
+		return true
+	case "session":
+		if strVal(rec["forkTrigger"]) != "" {
+			return true
+		}
+		if hasOMPRuntimeField(rec["runtime"]) {
+			return true
+		}
+	case "message":
+		if msg, ok := rec["message"].(map[string]any); ok {
+			switch strVal(msg["role"]) {
+			case "bashExecution", "pythonExecution", "hookMessage",
+				"fileMention", "branchSummary", "compactionSummary":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasOMPRuntimeField(v any) bool {
+	switch rt := v.(type) {
+	case string:
+		low := strings.ToLower(strings.TrimSpace(rt))
+		return strings.Contains(low, "omp") || strings.Contains(low, "oh-my-pi")
+	case map[string]any:
+		name := strings.ToLower(strings.TrimSpace(firstNonEmpty(strVal(rt["name"]), strVal(rt["id"]))))
+		if name != "" {
+			return strings.Contains(name, "omp") || strings.Contains(name, "oh-my-pi")
+		}
+		return strings.TrimSpace(strVal(rt["version"])) != ""
+	default:
+		return false
+	}
+}
+
+func isUnderOMPHome(path string) bool {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return false
+	}
+	ompHome := filepath.Clean(filepath.Join(home, ".omp"))
+	if resolved, err := filepath.EvalSymlinks(ompHome); err == nil {
+		ompHome = filepath.Clean(resolved)
+	}
+	target := filepath.Clean(path)
+	if resolved, err := filepath.EvalSymlinks(target); err == nil {
+		target = filepath.Clean(resolved)
+	}
+	rel, err := filepath.Rel(ompHome, target)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (!strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel))
 }

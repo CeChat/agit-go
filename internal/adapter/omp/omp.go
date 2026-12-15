@@ -421,13 +421,65 @@ func isAdvisorTranscriptName(name string) bool {
 	return strings.HasPrefix(name, "__advisor")
 }
 
+type flatDirSpec struct {
+	dir    string
+	shared bool
+}
+
+func isUnderOMPHome(dir string) bool {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return false
+	}
+	ompHome := resolveEquivalentPath(filepath.Join(home, ".omp"))
+	_, ok := relativeWithin(ompHome, resolveEquivalentPath(dir))
+	return ok
+}
+
+func sessionsDirWithShared() (string, bool, error) {
+	if profile := strings.TrimSpace(os.Getenv("OMP_PROFILE")); profile != "" && profile != "default" {
+		dir, err := SessionsDir()
+		return dir, false, err
+	}
+	if envDir := strings.TrimSpace(os.Getenv("PI_CODING_AGENT_DIR")); envDir != "" {
+		cleaned := filepath.Clean(envDir)
+		return filepath.Join(cleaned, "sessions"), !isUnderOMPHome(cleaned), nil
+	}
+	dir, err := SessionsDir()
+	return dir, false, err
+}
+
+func flatSessionDirSpecs() []flatDirSpec {
+	var specs []flatDirSpec
+	seen := make(map[string]struct{})
+	add := func(envKey string, checkShared bool) {
+		if v := strings.TrimSpace(os.Getenv(envKey)); v != "" {
+			cleaned := filepath.Clean(v)
+			if _, ok := seen[cleaned]; !ok {
+				seen[cleaned] = struct{}{}
+				shared := false
+				if checkShared {
+					shared = !isUnderOMPHome(cleaned)
+				}
+				specs = append(specs, flatDirSpec{dir: cleaned, shared: shared})
+			}
+		}
+	}
+	add("OMP_SESSION_DIR", false)
+	add("PI_CODING_AGENT_SESSION_DIR", true)
+	return specs
+}
+
 // Discover lists OMP sessions on disk (including all CWD bucket encodings and
 // nested subagent transcripts) without parsing full transcripts.
+// When scanning shared PI_CODING_AGENT_DIR / PI_CODING_AGENT_SESSION_DIR
+// locations outside ~/.omp, only files carrying an OMP-exclusive signature are
+// claimed so plain Pi transcripts remain owned by the pi adapter.
 func (a *Adapter) Discover() ([]adapter.SessionRef, error) {
 	var refs []adapter.SessionRef
 	seenPath := make(map[string]struct{})
 
-	addFile := func(path string) {
+	addFile := func(path string, requireOMPSig bool) {
 		abs, err := filepath.Abs(path)
 		if err != nil {
 			abs = path
@@ -435,16 +487,19 @@ func (a *Adapter) Discover() ([]adapter.SessionRef, error) {
 		if _, ok := seenPath[abs]; ok {
 			return
 		}
-		ref, ok := inspectSessionFile(abs)
+		meta, ok := inspectSessionFileDetailed(abs)
 		if !ok {
 			return
 		}
+		if requireOMPSig && !meta.hasOMPSignature {
+			return
+		}
 		seenPath[abs] = struct{}{}
-		refs = append(refs, ref)
+		refs = append(refs, meta.ref)
 	}
 
-	var scanDir func(dir string, depth int)
-	scanDir = func(dir string, depth int) {
+	var scanDir func(dir string, depth int, requireOMPSig bool)
+	scanDir = func(dir string, depth int, requireOMPSig bool) {
 		if depth > maxSubSessionDepth {
 			return
 		}
@@ -459,22 +514,22 @@ func (a *Adapter) Discover() ([]adapter.SessionRef, error) {
 			}
 			p := filepath.Join(dir, name)
 			if entry.IsDir() {
-				scanDir(p, depth+1)
+				scanDir(p, depth+1, requireOMPSig)
 			} else if isSessionTranscriptName(name) && !isAdvisorTranscriptName(name) {
-				addFile(p)
+				addFile(p, requireOMPSig)
 			}
 		}
 	}
 
-	if root, err := SessionsDir(); err == nil {
+	if root, shared, err := sessionsDirWithShared(); err == nil {
 		if info, statErr := os.Stat(root); statErr == nil && info.IsDir() {
-			scanDir(root, 0)
+			scanDir(root, 0, shared)
 		}
 	}
 
-	for _, flatDir := range FlatSessionDirs() {
-		if info, statErr := os.Stat(flatDir); statErr == nil && info.IsDir() {
-			scanDir(flatDir, 0)
+	for _, spec := range flatSessionDirSpecs() {
+		if info, statErr := os.Stat(spec.dir); statErr == nil && info.IsDir() {
+			scanDir(spec.dir, 0, spec.shared)
 		}
 	}
 
@@ -517,6 +572,57 @@ type inspectedMeta struct {
 	parentSession    string
 	forkTrigger      string
 	parentToolCallID string
+	hasOMPSignature  bool
+}
+
+// isOMPRecordSignature reports whether a parsed JSONL record carries an
+// OMP-exclusive signature (used to distinguish OMP transcripts from plain Pi
+// transcripts inside shared PI_CODING_AGENT_* directories).
+func isOMPRecordSignature(rec map[string]any) bool {
+	if rec == nil {
+		return false
+	}
+	if _, ok := rec["activeLeafId"]; ok {
+		return true
+	}
+	switch strVal(rec["type"]) {
+	case "title", "title_change", "session_init", "service_tier_change",
+		"model_usage", "model_preset", "sampling_change", "mode_change",
+		"reset_boundary", "ttsr_injection", "credential_pin":
+		return true
+	case "session":
+		if strVal(rec["forkTrigger"]) != "" {
+			return true
+		}
+		if hasOMPRuntimeField(rec["runtime"]) {
+			return true
+		}
+	case "message":
+		if msg, ok := rec["message"].(map[string]any); ok {
+			switch strVal(msg["role"]) {
+			case "bashExecution", "pythonExecution", "hookMessage",
+				"fileMention", "branchSummary", "compactionSummary":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasOMPRuntimeField(v any) bool {
+	switch rt := v.(type) {
+	case string:
+		low := strings.ToLower(strings.TrimSpace(rt))
+		return strings.Contains(low, "omp") || strings.Contains(low, "oh-my-pi")
+	case map[string]any:
+		name := strings.ToLower(strings.TrimSpace(firstNonEmpty(strVal(rt["name"]), strVal(rt["id"]))))
+		if name != "" {
+			return strings.Contains(name, "omp") || strings.Contains(name, "oh-my-pi")
+		}
+		return strings.TrimSpace(strVal(rt["version"])) != ""
+	default:
+		return false
+	}
 }
 
 func inspectSessionFile(path string) (adapter.SessionRef, bool) {
@@ -552,6 +658,7 @@ func inspectSessionFileDetailed(path string) (inspectedMeta, bool) {
 		forkTrigger      string
 		parentToolCallID string
 		foundHdr         bool
+		hasOMPSig        bool
 		linesRead        int
 	)
 
@@ -564,6 +671,9 @@ func inspectSessionFileDetailed(path string) (inspectedMeta, bool) {
 		var rec map[string]any
 		if err := json.Unmarshal([]byte(line), &rec); err != nil {
 			continue
+		}
+		if !hasOMPSig && isOMPRecordSignature(rec) {
+			hasOMPSig = true
 		}
 		recType := strVal(rec["type"])
 		switch recType {
@@ -616,7 +726,7 @@ func inspectSessionFileDetailed(path string) (inspectedMeta, bool) {
 				}
 			}
 		}
-		if foundHdr && preview != "" && title != "" && (forkTrigger != "task" || agent != "") {
+		if foundHdr && hasOMPSig && preview != "" && title != "" && (forkTrigger != "task" || agent != "") {
 			break
 		}
 	}
@@ -657,6 +767,7 @@ func inspectSessionFileDetailed(path string) (inspectedMeta, bool) {
 		parentSession:    parentSession,
 		forkTrigger:      forkTrigger,
 		parentToolCallID: parentToolCallID,
+		hasOMPSignature:  hasOMPSig,
 	}, true
 }
 

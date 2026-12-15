@@ -12,11 +12,12 @@ binary: aggo
 module: github.com/CeChat/agit-go
 go_version: "1.24+" # go.mod toolchain: 1.27.5
 entrypoint: cmd/aggo/main.go
-cli_version: "0.3.0-go"
+release_version: "v0.3.3" # release builds inject -X internal/commands.Version=<VERSION>
+storage_layout: "v1" # Rust AgentGit byte-compatible; reads v1, Rust v0, and legacy Go
 packages_tested: 34
 whitebox_coverage_baseline: "90.9%+"
 runtimes_supported: 16
-first_class_runtime: omp # oh-my-pi
+first_class_runtime: omp # oh-my-pi v19.6.1 (incl. multi-agent sub-sessions)
 mcp_protocol_version: "2025-03-26"
 mcp_tools_wired: 8
 json_output_schema: "cli-output"
@@ -25,6 +26,14 @@ default_agit_home: "~/.agit" # overridable via $AGIT_HOME
 default_hub_url: "https://agent-git.com" # overridable via $AGIT_HUB_URL
 upgrade_api_env: "AGIT_UPGRADE_API_URL" # overrides GitHub Releases API endpoint
 ```
+
+### Live End-to-End Verification Matrix (`https://agent-git.com`)
+
+Verified live against `https://agent-git.com` (import, Layout v1 `_object_hash` provenance verification, and authenticated push):
+- **Codex CLI** (`codex`) — multi-turn agentic sessions
+- **OMP CLI** (`omp`) — v19.6.1 parent sessions + parallel `task` multi-agent sub-sessions
+- **Pi CLI** (`pi`) — branching JSONL sessions & high-precision cost/timing floats
+- **OpenCode CLI** (`opencode`) — `opencode export` JSON transcripts (`info` metadata + turns)
 
 ### Essential `Makefile` & Go Commands
 
@@ -56,13 +65,13 @@ Current quality baseline: **90.9%+ white-box statement coverage across 34 packag
 | :--- | :--- |
 | `cmd/aggo/main.go` | Process entry point: calls `all.RegisterAll()` then `os.Exit(commands.Execute())`. |
 | `internal/commands/` | Cobra CLI command tree (`root.go`, `auth.go`, `repos.go`, `session.go`, `run.go`, `inspect.go`, `view_ctx.go`, `merge.go`, `security.go`, `ops.go`, `analytics.go`, `hub_collab.go`, `mcp_tools.go`) + E2E & parity tests. |
-| `internal/domain/` | Pure business logic with **zero stdout/stderr writes**: `install`, `meta`, `privacy`, `query`, `redact`, `refs`, `repo`, `secrets`, `storage`, `store`, `text`, `transcript`, `turn`, `workspace`. |
-| `internal/adapter/` | Unified Session IR (`types.go`), thread-safe global registry (`Register`, `Get`, `Normalize`, `All`), and 16 runtime adapters: `omp`, `pi`, `claudecode`, `codex`, `opencode`, `geminicli`, `antigravity` (CLI + IDE), `extra` (8 runtimes), wired in `all/all.go`. |
-| `internal/infra/` | Cross-domain infrastructure: `$AGIT_HOME` paths & `config.json` (`config.go`), `credentials.json` (`credentials.go`), `git` subprocess wrapper (`git.go`), file locking (`lock.go`). |
+| `internal/domain/` | Pure business logic with **zero stdout/stderr writes**: `install`, `meta`, `privacy`, `query`, `redact`, `refs`, `repo`, `secrets`, `storage` (Layout v1 writer + v0/legacy reader), `store`, `text`, `transcript` (`WireEnvelope` & `serde_json`/`ryu` `CanonicalizeJSON`), `turn`, `workspace`. |
+| `internal/adapter/` | Unified Session IR (`types.go`), thread-safe global registry (`Register`, `Get`, `Normalize`, `All`), and 16 runtime adapters: `omp` (v19.6.1 multi-agent), `pi`, `claudecode`, `codex`, `opencode`, `geminicli`, `antigravity` (CLI + IDE), `extra` (8 runtimes), wired in `all/all.go`. |
+| `internal/infra/` | Cross-domain infrastructure: `$AGIT_HOME` paths & `config.json` (`config.go`), `credentials.json` with `refresh_token`/`refresh_expires_at` (`credentials.go`), `git` subprocess wrapper (`git.go`), file locking (`lock.go`). |
 | `internal/exitcode/` | Stable semantic process exit codes (`0`..`8`) and `CategorizedError`. |
 | `internal/ui/` | Structured `--json` envelope (`json.go`), ANSI theme (`theme.go`), tables (`table.go`), prompts (`prompt.go`), transcript & Markdown rendering (`transcript.go`). |
 | `internal/tui/` | Interactive terminal session picker (`picker.go`), viewer (`viewer.go`), and key bindings (`keys.go`). |
-| `internal/hub/` | AgentGit Hub HTTP API client (`client.go`), Git transport helpers (`git.go`), API types (`types.go`). |
+| `internal/hub/` | AgentGit Hub HTTP API client (`client.go` with proactive & reactive `POST /api/auth/refresh` rolling token renewal), Git smart-HTTP transport helpers (`git.go` with auth-retry & Bearer redaction), API types (`types.go`). |
 | `internal/mcp/` | Stdio JSON-RPC 2.0 MCP server (`server.go`, `types.go`) with pluggable `RegisterTool`. |
 | `internal/protocol/` | Wire types for Remote Control (`Frame`, `PermissionMode`, `Delivery`, `SessionInfo`, `TurnEvent`). |
 | `internal/rc/` | Remote Control daemon `agitd` (`daemon.go`), runtime harness drivers (`harness.go`), thread-safe session supervisor (`supervisor.go`), WS-to-TCP tunnel (`tunnel.go`). |
@@ -77,11 +86,11 @@ flowchart TD
     CMD["cmd/aggo (main.go)"] --> CLI["internal/commands (Cobra CLI + MCP wiring)"]
     CLI --> UI["internal/ui & internal/tui (stdout/stderr & JSON envelope)"]
     CLI --> DOM["internal/domain/* (Pure business logic, ZERO stdout)"]
-    CLI --> HUB["internal/hub (Hub HTTP/Git client)"]
+    CLI --> HUB["internal/hub (Hub HTTP/Git client + auto-refresh)"]
     CLI --> MCP["internal/mcp (JSON-RPC 2.0 stdio server)"]
     CLI --> RC["internal/rc (agitd HTTP/WS daemon + Supervisor)"]
     DOM --> ADP["internal/adapter/* (Unified Session IR + 16 adapters)"]
-    DOM --> INF["internal/infra (Paths, Git exec, Locks, Config)"]
+    DOM --> INF["internal/infra (Paths, Git exec, Locks, Config, Credentials)"]
     RC --> PROTO["internal/protocol (RC Wire Types)"]
     RC --> INF
     HUB --> INF
@@ -92,17 +101,22 @@ flowchart TD
 
 Future AI agents and contributors MUST preserve every invariant below — each is backed by white-box regression tests:
 
-1. **Storage integrity & path-traversal defense (`internal/domain/storage/storage.go`)**:
-   - `storage.ReadSession` MUST validate that every hash in `manifest.EventHashes` is an exact **64-character lowercase hexadecimal** SHA-256 digest before joining it under `session/events/` (blocking `../` traversal and malformed object names), and verify `transcript.HashEvent(ev) == expectedHash` for every loaded event.
-   - `storage.ReadSession` MUST verify `transcript.HashBytes(raw) == manifest.RawSHA256` whenever `manifest.RawSHA256 != ""` so tampered `session/raw.jsonl` bytes fail closed.
-2. **Vault AAD binding & PBKDF2 iteration floor (`internal/domain/privacy/vault.go`, `envelope.go`)**:
+1. **Storage Layout v1 byte-compatibility & path-traversal defense (`internal/domain/storage/storage.go`, `internal/domain/transcript/transcript.go`)**:
+   - `storage.WriteSession` writes Rust AgentGit layout v1: `session/meta.json` (`layout: "v1"`, `line`, `kind`, `session: "agit-<40hex>"`), root `LOG` & `VIEW` (40-char lowercase hex IDs, LF-terminated), sharded `events/a/b/c/d/<40hex>` canonical `WireEnvelope` objects, and managed `.gitattributes` (`-text -merge -diff` on `events/**`, `-text -merge` on `LOG`/`VIEW`).
+   - `transcript.CanonicalizeJSON` MUST preserve Rust `serde_json`/`ryu` float normalization (including the `1e-5` fixed-point lower bound, e.g. `5.6832e-5` -> `0.000056832`) and exact `WireEnvelope` field order (`_source`, `_session_id`, `_object_hash`, `content`) so `_object_hash` matches `agent-git.com` byte-for-byte.
+   - `storage.ReadSession` MUST validate 40-char lowercase hex event IDs in `LOG`/`VIEW` for layout v1, and preserve fail-closed backward-compatible reads for Rust v0 (`session/log.jsonl`) and legacy Go (`manifest.EventHashes` validated as exact 64-char lowercase hex + re-hash verification + `RawSHA256` verification on `session/raw.jsonl`).
+2. **Hub token persistence, rolling refresh & Bearer redaction (`internal/hub/client.go`, `internal/hub/git.go`, `internal/infra/credentials.go`)**:
+   - `aggo login` device-code polling MUST persist `refresh_token` and `refresh_expires_at` alongside `access_token` in `$AGIT_HOME/credentials.json` (`0600`).
+   - `hub.Client` MUST proactively refresh tokens expiring within `60s` (`refreshLeeway`) via `POST /api/auth/refresh`, automatically retry once on HTTP `401` or Git smart-HTTP auth errors (`push`, `fetch`, `clone`), serialize refreshes with `refreshMu`, and check disk for an already-rotated token before replaying a single-use `refresh_token`.
+   - Git subprocess errors MUST redact `Authorization: Bearer ...` headers before surfacing to users or logs.
+3. **Vault AAD binding & PBKDF2 iteration floor (`internal/domain/privacy/vault.go`, `envelope.go`)**:
    - Encrypted vault payloads MUST authenticate with the fixed Additional Authenticated Data constant `vaultAAD = "agit-secret-vault-v1"` via `EncryptEnvelope(..., []byte(vaultAAD))` and `DecryptEnvelopeWithAAD(..., []byte(vaultAAD))` so envelopes cannot be swapped across contexts.
    - Passphrase-derived vaults MUST enforce the PBKDF2-HMAC-SHA256 iteration floor (`minPBKDF2Iterations = 10_000`, default `pbkdf2Iterations = 210_000`) and reject any on-disk vault specifying fewer iterations.
-3. **Adapter concurrency, path sanitization & nil-session safety (`internal/adapter/*`)**:
+4. **Adapter concurrency, path sanitization & nil-session safety (`internal/adapter/*`)**:
    - Global registry mutations and lookups (`adapter.Register`, `All`, `Normalize`, `Get`) MUST hold `registryMu` (`sync.RWMutex`) so concurrent registration/read paths remain race-free under `go test -race`.
    - Every adapter's `Install()` MUST sanitize `sessionID` against path traversal (stripping/rejecting `/`, `\`, `..`, and control characters) before constructing destination filenames.
    - All 16 adapters MUST handle `nil` `session` safely during cross-runtime `Install()` (returning a clean error rather than panicking on a nil pointer dereference).
-4. **GitHub Push Protection (synthetic secrets in tests)**:
+5. **GitHub Push Protection (synthetic secrets in tests)**:
    - Never commit contiguous synthetic secret literals matching real provider token formats (GitHub PATs, OpenAI/Anthropic/Stripe/AWS/Slack keys, private keys) anywhere in `*_test.go` or docs — always construct synthetic test tokens via runtime string concatenation (e.g. `"ghp_" + "AbCdEf..."`, `"sk-ant-" + "api03-..."`).
 
 ### Architectural Rules
@@ -182,26 +196,29 @@ On failure (`ok: false`), `data` is omitted and `error` contains the diagnostic 
 
 ---
 
-## 7. `omp` (`oh-my-pi`) Adapter Invariants (`internal/adapter/omp/omp.go`)
+## 7. `omp` (`oh-my-pi` v19.6.1) Adapter Invariants (`internal/adapter/omp/omp.go`)
 
-1. **Directory resolution precedence (`omp.AgentDir()`)**:
+1. **Directory resolution & CWD bucket encoding (`omp.AgentDir()`, `EncodeSessionDirName()`)**:
    1. `OMP_PROFILE` (when set, non-empty, and `!= "default"`) -> `~/.omp/profiles/<profile>/agent`
    2. `PI_CODING_AGENT_DIR` (when set and non-empty) -> `$PI_CODING_AGENT_DIR`
    3. Default -> `~/.omp/agent`
-   - Per-project sessions live under `<agent_dir>/sessions/--<cwd-slug>--/` where `CwdSlug` trims leading `/` or `\` and replaces `/`, `\`, `:` with `-`.
+   - Per-project session folders match OMP v19.6.1 `session-paths.ts`: `-tmp` / `-tmp-<rel>` under temp root, `-` / `-<rel>` under home, and `--<CwdSlug(cwd)>--` otherwise (`SessionDirNames()` also checks legacy `--<cwd-slug>--`).
    - Flat session directories from `OMP_SESSION_DIR` and `PI_CODING_AGENT_SESSION_DIR` are also scanned by `Discover()`.
-2. **Fixed-width 256-byte `title` header slot (`TitleSlotBytes = 256`)**:
-   - Line 1 of modern OMP JSONL files is `{"type":"title","title":"..."}` space-padded to **exact length 256 bytes** including the trailing `\n` (`255` bytes JSON+spaces + `1` byte `\n`).
-   - `FormatTitleSlot(title)` normalizes whitespace, truncates by UTF-8 rune boundary if marshaled JSON exceeds 255 bytes, pads with ASCII spaces (`0x20`), and appends `\n`.
-   - `Parse()` supports both modern files (line 1 `title` slot + line 2 `session` header) and legacy files starting directly with `{"type":"session","version":3,...}`.
-3. **`id` / `parentId` tree reconstruction**:
-   - Active leaf is selected from an explicit `{"type":"leaf","leafId":"..."}` record if present; otherwise the last tree-bearing entry's `id`.
-   - `Parse()` walks `parentId` pointers back to the root (with cycle guard via `visited` map), reverses to root-to-leaf order, and merges non-tree entries (e.g. `session_init` without `id`) in original line order.
-4. **Lossless native install vs. cross-runtime render**:
-   - `Install()` writes raw bytes verbatim when `sourceRuntime == "omp"` and `len(raw) > 0`; otherwise renders a fresh OMP JSONL via `Render()` with the 256-byte title slot, `version: 3` session header, and `n000001`..`nNNNNNN` linked nodes.
+2. **Fixed-width 256-byte Title Slot (`TitleSlotBytes = 256`, `v: 1`)**:
+   - Line 1 of modern OMP v19.6.1 JSONL files is `{"type":"title","v":1,"title":"...","updatedAt":"...","pad":"..."}` padded to **exact length 256 bytes** including the trailing `\n` (`255` bytes JSON + `1` byte `\n`).
+   - `FormatTitleSlot(title)` strips NULs/invalid UTF-8, collapses whitespace, truncates on UTF-8 rune boundaries if needed, fills `pad` to exact `255` bytes, and appends `\n`.
+   - `Parse()` supports modern `v: 1` title slots, legacy space-padded title slots, and legacy files starting directly with `{"type":"session","version":3,...}`.
+3. **`activeLeafId` off-branch tracking & `id`/`parentId` tree reconstruction**:
+   - Tracks `activeLeafId` on off-branch metadata entries (`model_usage`, `sampling_change`, `credential_pin`) as well as legacy `{"type":"leaf","leafId":"..."}` markers so off-branch writes never truncate active conversation history.
+   - `Parse()` walks `parentId` pointers back to the root (cycle-guarded via `visited` map), reverses to root-to-leaf order, and merges non-tree entries in original line order.
+4. **Multi-agent `task` subagents, recursive sub-sessions & full message roles**:
+   - Extracts parallel `task` subagent result summaries and artifact/patch/session paths, and recursively discovers nested `<stem>/<AgentId>.jsonl` (and `<AgentId>/<Child>.jsonl`) child transcripts via `DiscoverSubSessions()` (skipping `__advisor*` files and symlinks, bounded by `maxSubSessionDepth = 16`).
+   - Parses `bashExecution`, `pythonExecution`, `branchSummary`, `compactionSummary`, `fileMention`, `/tan` custom messages, `steering: true` interjections, `redactedThinking`, `anthropicServerTool`, and multimodal content blocks.
+5. **Lossless native install vs. cross-runtime render**:
+   - `Install()` writes raw bytes verbatim when `sourceRuntime == "omp"` and `len(raw) > 0`; otherwise renders a fresh OMP v19.6.1 JSONL via `Render()` with the 256-byte `v: 1` title slot, Unix ms timestamps, `version: 3` session header, FIFO `toolCallId` pairing, and `n000001`..`nNNNNNN` linked nodes.
    - `sessionID` is sanitized against path traversal and `nil` `session` inputs fail cleanly without panicking.
-5. **Skill & hook setup (`aggo setup --runtime omp`)**:
-   - Writes `<agent_dir>/skills/agit/SKILL.md` AND `<agent_dir>/extensions/agit-hook.mjs` (listening on `agent_end` and `turn_end`, spawning detached `aggo hooks stop --runtime omp`).
+6. **Skill & hook setup (`aggo setup --runtime omp`)**:
+   - Writes `<agent_dir>/skills/agit/SKILL.md` AND `<agent_dir>/extensions/agit-hook.mjs` (listening on `agent_end` and `turn_end`, spawning detached `hooks stop --runtime omp`).
 
 ---
 
