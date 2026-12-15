@@ -5,6 +5,16 @@ All notable changes to **aggo** (`github.com/CeChat/agit-go`) will be documented
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-15
+
+### Added
+- **Storage layout v1 writer**: Emit Rust AgentGit storage layout v1 (`session/meta.json` with `layout: "v1"`, `line`, `kind`, and `session: "agit-<40hex>"`; root `LOG`, `VIEW`, `.gitattributes`; and sharded `events/a/b/c/d/<40hex>` canonical `WireEnvelope` objects) while preserving read compatibility with v0 and legacy layouts.
+
+### Fixed
+- **Byte-identical `_object_hash` parity with `agent-git.com`**: Align `CanonicalizeJSON` float normalization with default Rust `serde_json`/`ryu` rounding so provenance verification succeeds on high-precision cost/timing floats (verified live across Codex CLI, OMP CLI, Pi CLI, and OpenCode CLI).
+- **Live Hub repository & push flow**: Send `public` boolean and parse `agent_id`/`web_url` in `CreateRepo`, auto-configure the `origin` remote when missing on `aggo push`, and redact `Authorization: Bearer` headers from Git error output.
+- **OpenCode export metadata parsing**: Read top-level `info` metadata (`id`, `directory`, `title`) from `opencode export` JSON transcripts.
+
 ## [0.3.1] - 2026-12-15
 
 ### Fixed
