@@ -1,0 +1,16 @@
+# Binaries
+/agit
+/agit.exe
+/bin/
+/dist/
+
+# Test & coverage artifacts
+*.test
+*.out
+coverage.txt
+
+# OS / Editor
+.DS_Store
+.idea/
+.vscode/
+*.swp
