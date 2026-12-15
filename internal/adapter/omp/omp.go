@@ -78,7 +78,7 @@ func AgentDir() (string, error) {
 		return filepath.Join(home, ".omp", "profiles", profile, "agent"), nil
 	}
 	if dir := strings.TrimSpace(os.Getenv("PI_CODING_AGENT_DIR")); dir != "" {
-		return dir, nil
+		return filepath.Clean(dir), nil
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -171,21 +171,47 @@ func (a *Adapter) ResumeCommand(sessionID string, sessionPath string, _ string, 
 }
 
 // ExtensionScript returns an OMP extension/hook JS/MJS script that calls
-// `agit hooks stop --runtime omp` on turn completion.
+// `agit hooks stop --runtime omp --session <id> --path <file>` on turn completion.
 func ExtensionScript() string {
 	return `// agit hook extension for OMP (oh-my-pi)
 import { spawn } from "node:child_process";
 
 function notifyAgitStop(ctx) {
   const env = { ...process.env };
-  if (ctx?.sessionId) env.AGIT_SESSION_ID = String(ctx.sessionId);
-  if (ctx?.sessionPath) env.AGIT_SESSION_PATH = String(ctx.sessionPath);
-  if (ctx?.cwd) env.AGIT_CWD = String(ctx.cwd);
+  const sessionId =
+    ctx?.sessionId ??
+    ctx?.sessionManager?.getSessionId?.() ??
+    ctx?.session?.id ??
+    "";
+  const sessionPath =
+    ctx?.sessionPath ??
+    ctx?.sessionFile ??
+    ctx?.sessionManager?.getSessionFile?.() ??
+    ctx?.session?.path ??
+    "";
+  const cwd = ctx?.cwd ?? "";
+
+  const args = ["hooks", "stop", "--runtime", "omp"];
+  if (sessionId) {
+    args.push("--session", String(sessionId));
+    env.AGIT_SESSION_ID = String(sessionId);
+  }
+  if (sessionPath) {
+    args.push("--path", String(sessionPath));
+    env.AGIT_SESSION_PATH = String(sessionPath);
+  }
+  if (cwd) {
+    env.AGIT_CWD = String(cwd);
+  }
+
   try {
-    const child = spawn("agit", ["hooks", "stop", "--runtime", "omp"], {
+    const child = spawn("agit", args, {
       stdio: "ignore",
       detached: true,
       env,
+    });
+    child.on("error", () => {
+      // Missing agit binary or spawn failure: ignore so OMP never crashes.
     });
     child.unref();
   } catch {
@@ -316,7 +342,7 @@ func inspectSessionFile(path string) (adapter.SessionRef, bool) {
 
 	for scanner.Scan() && linesRead < 40 {
 		linesRead++
-		line := strings.TrimSpace(scanner.Text())
+		line := trimJSONLine(scanner.Text())
 		if line == "" {
 			continue
 		}
@@ -417,7 +443,7 @@ func (a *Adapter) Parse(raw []byte) (*adapter.Session, error) {
 	lineNum := 0
 	for scanner.Scan() {
 		lineNum++
-		trimmed := strings.TrimSpace(scanner.Text())
+		trimmed := trimJSONLine(scanner.Text())
 		if trimmed == "" {
 			continue
 		}
@@ -448,14 +474,6 @@ func (a *Adapter) Parse(raw []byte) (*adapter.Session, error) {
 				explicitLeafID = lid
 			}
 			continue
-		case "session_info":
-			if t := firstNonEmpty(strVal(rec["name"]), strVal(rec["title"])); t != "" {
-				sess.Title = t
-			}
-		case "model_change":
-			if m := firstNonEmpty(strVal(rec["modelId"]), strVal(rec["model"])); m != "" {
-				sess.Model = m
-			}
 		}
 
 		e := rawEntry{
@@ -469,6 +487,8 @@ func (a *Adapter) Parse(raw []byte) (*adapter.Session, error) {
 		if e.id != "" {
 			treeNodes[e.id] = e
 			lastTreeID = e.id
+			// A tree entry appended after a leaf pointer supersedes it.
+			explicitLeafID = ""
 		}
 	}
 	if err := scanner.Err(); err != nil {
@@ -514,15 +534,21 @@ func (a *Adapter) Parse(raw []byte) (*adapter.Session, error) {
 		}
 	}
 
+	calls := make(map[string]toolCallMeta)
 	for _, e := range active {
-		events := parseRecord(e.rec, e.lineNum, sess)
+		events := parseRecord(e.rec, e.lineNum, sess, calls)
 		sess.Events = append(sess.Events, events...)
 	}
 
 	return sess, nil
 }
 
-func parseRecord(rec map[string]any, lineNum int, sess *adapter.Session) []adapter.Event {
+type toolCallMeta struct {
+	name  string
+	paths []string
+}
+
+func parseRecord(rec map[string]any, lineNum int, sess *adapter.Session, calls map[string]toolCallMeta) []adapter.Event {
 	recType := strVal(rec["type"])
 	ts := strVal(rec["timestamp"])
 	ln := intPtr(lineNum)
@@ -558,18 +584,40 @@ func parseRecord(rec map[string]any, lineNum int, sess *adapter.Session) []adapt
 			if m := strVal(msg["model"]); m != "" {
 				sess.Model = m
 			}
-			return parseAssistantContent(msg["content"], ts, ln)
+			return parseAssistantContent(msg["content"], ts, ln, calls)
 
 		case "toolResult", "tool_result", "tool":
+			callID := firstNonEmpty(strVal(msg["toolCallId"]), strVal(msg["tool_call_id"]))
 			toolName := firstNonEmpty(strVal(msg["toolName"]), strVal(msg["tool"]), strVal(msg["name"]))
+			paths := mergePaths(extractPaths(msg), extractPaths(msg["details"]))
+			if callID != "" && calls != nil {
+				if meta, ok := calls[callID]; ok {
+					if toolName == "" {
+						toolName = meta.name
+					}
+					if len(paths) == 0 && len(meta.paths) > 0 {
+						paths = append([]string(nil), meta.paths...)
+					}
+				}
+			}
 			text := extractMessageText(msg["content"])
 			if text == "" {
 				text = strVal(msg["output"])
+			}
+			if boolVal(msg["isError"]) || boolVal(msg["is_error"]) {
+				trimmed := strings.TrimSpace(text)
+				lower := strings.ToLower(trimmed)
+				if trimmed == "" {
+					text = "[error]"
+				} else if !strings.HasPrefix(lower, "[error]") {
+					text = "[error] " + text
+				}
 			}
 			return []adapter.Event{{
 				Kind:      adapter.EventToolResult,
 				Tool:      toolName,
 				Text:      text,
+				Paths:     paths,
 				Timestamp: ts,
 				Line:      ln,
 			}}
@@ -643,12 +691,51 @@ func parseRecord(rec map[string]any, lineNum int, sess *adapter.Session) []adapt
 			Line:      ln,
 		}}
 
+	case "session_info":
+		if t := firstNonEmpty(strVal(rec["name"]), strVal(rec["title"])); t != "" {
+			sess.Title = t
+		}
+		return nil
+
+	case "model_change":
+		m := firstNonEmpty(strVal(rec["modelId"]), strVal(rec["model"]))
+		if m != "" {
+			sess.Model = m
+		}
+		return []adapter.Event{{
+			Kind:      adapter.EventOther,
+			Tool:      "model_change",
+			Text:      m,
+			Timestamp: ts,
+			Line:      ln,
+		}}
+
+	case "thinking_level_change":
+		level := firstNonEmpty(strVal(rec["thinkingLevel"]), strVal(rec["level"]))
+		return []adapter.Event{{
+			Kind:      adapter.EventOther,
+			Tool:      "thinking_level_change",
+			Text:      level,
+			Timestamp: ts,
+			Line:      ln,
+		}}
+
+	case "service_tier_change":
+		tier := firstNonEmpty(strVal(rec["serviceTier"]), strVal(rec["tier"]))
+		return []adapter.Event{{
+			Kind:      adapter.EventOther,
+			Tool:      "service_tier_change",
+			Text:      tier,
+			Timestamp: ts,
+			Line:      ln,
+		}}
+
 	default:
 		return nil
 	}
 }
 
-func parseAssistantContent(content any, ts string, ln *int) []adapter.Event {
+func parseAssistantContent(content any, ts string, ln *int, calls map[string]toolCallMeta) []adapter.Event {
 	switch c := content.(type) {
 	case string:
 		if strings.TrimSpace(c) == "" {
@@ -696,6 +783,9 @@ func parseAssistantContent(content any, ts string, ln *int) []adapter.Event {
 				}
 				argsText := formatArgs(args)
 				paths := extractPaths(args)
+				if callID := strVal(block["id"]); callID != "" && calls != nil {
+					calls[callID] = toolCallMeta{name: name, paths: paths}
+				}
 				kind := adapter.EventToolUse
 				if isEditTool(name) {
 					kind = adapter.EventFileEdit
@@ -718,27 +808,32 @@ func parseAssistantContent(content any, ts string, ln *int) []adapter.Event {
 
 // FormatTitleSlot formats a fixed-width 256-byte OMP title line ending with '\n'.
 func FormatTitleSlot(title string) string {
-	// Clean newlines/tabs so it stays single-line JSON.
+	// Strip NULs, invalid UTF-8, and collapse newlines/tabs so it stays single-line JSON.
+	title = strings.ToValidUTF8(strings.ReplaceAll(title, "\x00", ""), "")
 	title = strings.Join(strings.Fields(title), " ")
 
+	type titleRecord struct {
+		Type  string `json:"type"`
+		Title string `json:"title"`
+	}
 	encode := func(t string) []byte {
-		b, _ := json.Marshal(map[string]string{
-			"type":  "title",
-			"title": t,
+		b, _ := json.Marshal(titleRecord{
+			Type:  "title",
+			Title: t,
 		})
 		return b
 	}
 
-	raw := encode(title)
 	maxJSON := TitleSlotBytes - 1 // reserve 1 byte for trailing '\n'
-	for len(raw) > maxJSON && len(title) > 0 {
-		runes := []rune(title)
-		if len(runes) <= 1 {
-			title = ""
-		} else {
-			title = string(runes[:len(runes)-1])
-		}
-		raw = encode(title)
+	runes := []rune(title)
+	if len(runes) > maxJSON {
+		runes = runes[:maxJSON]
+	}
+
+	raw := encode(string(runes))
+	for len(raw) > maxJSON && len(runes) > 0 {
+		runes = runes[:len(runes)-1]
+		raw = encode(string(runes))
 	}
 	if len(raw) > maxJSON {
 		raw = encode("")
@@ -888,12 +983,25 @@ func (a *Adapter) Render(session *adapter.Session) ([]byte, error) {
 			if toolName == "" {
 				toolName = "unknown"
 			}
+			isErr := false
+			resultText := ev.Text
+			if strings.HasPrefix(resultText, "[error] ") {
+				isErr = true
+				resultText = strings.TrimPrefix(resultText, "[error] ")
+			} else if resultText == "[error]" {
+				isErr = true
+				resultText = ""
+			}
 			msg := map[string]any{
 				"role":       "toolResult",
 				"toolCallId": callID,
 				"toolName":   toolName,
-				"content":    []map[string]any{{"type": "text", "text": ev.Text}},
+				"content":    []map[string]any{{"type": "text", "text": resultText}},
+				"isError":    isErr,
 				"timestamp":  ts,
+			}
+			if len(ev.Paths) > 0 {
+				msg["details"] = map[string]any{"path": ev.Paths[0]}
 			}
 			rec = map[string]any{
 				"type":      "message",
@@ -907,8 +1015,12 @@ func (a *Adapter) Render(session *adapter.Session) ([]byte, error) {
 		case adapter.EventCompactSummary, adapter.EventCompactFiltered:
 			nodeIdx++
 			id := nextNodeID(nodeIdx)
+			recType := "compaction"
+			if ev.Tool == "branch_summary" {
+				recType = "branch_summary"
+			}
 			rec = map[string]any{
-				"type":      "compaction",
+				"type":      recType,
 				"id":        id,
 				"parentId":  nullableStr(prevID),
 				"timestamp": ts,
@@ -999,7 +1111,7 @@ func (a *Adapter) Install(session *adapter.Session, raw []byte, sourceRuntime st
 // RecordClass classifies a raw OMP JSONL record for tail settlement.
 func (a *Adapter) RecordClass(record map[string]any) adapter.RecordClass {
 	switch strVal(record["type"]) {
-	case "title", "thinking_level_change", "model_change", "usage", "label", "session_info", "leaf", "context_edit", "session_init":
+	case "title", "thinking_level_change", "model_change", "service_tier_change", "usage", "label", "session_info", "leaf", "context_edit", "session_init":
 		return adapter.RecordMetadata
 	case "session", "message", "compaction", "branch_summary", "custom", "custom_message":
 		return adapter.RecordContent
@@ -1108,23 +1220,70 @@ func parseArgsForRender(text string, paths []string) map[string]any {
 	return out
 }
 
+func trimJSONLine(line string) string {
+	return strings.Trim(line, " \t\r\n\x00")
+}
+
 func extractPaths(args any) []string {
-	m, ok := args.(map[string]any)
-	if !ok {
+	var m map[string]any
+	switch v := args.(type) {
+	case map[string]any:
+		m = v
+	case string:
+		trimmed := strings.TrimSpace(v)
+		if strings.HasPrefix(trimmed, "{") {
+			_ = json.Unmarshal([]byte(trimmed), &m)
+		}
+	}
+	if m == nil {
 		return nil
 	}
 	var paths []string
-	for _, key := range []string{"path", "file_path", "filePath", "target_file"} {
-		if p := strVal(m[key]); p != "" {
-			paths = append(paths, p)
+	seen := make(map[string]struct{})
+	add := func(p string) {
+		if p == "" {
+			return
+		}
+		if _, ok := seen[p]; ok {
+			return
+		}
+		seen[p] = struct{}{}
+		paths = append(paths, p)
+	}
+	for _, key := range []string{"path", "file_path", "filePath", "file", "target_file"} {
+		add(strVal(m[key]))
+	}
+	for _, listKey := range []string{"paths", "files"} {
+		if list, ok := m[listKey].([]any); ok {
+			for _, item := range list {
+				add(strVal(item))
+			}
 		}
 	}
 	return paths
 }
 
+func mergePaths(groups ...[]string) []string {
+	var out []string
+	seen := make(map[string]struct{})
+	for _, g := range groups {
+		for _, p := range g {
+			if p == "" {
+				continue
+			}
+			if _, ok := seen[p]; ok {
+				continue
+			}
+			seen[p] = struct{}{}
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 func isEditTool(name string) bool {
 	switch strings.ToLower(name) {
-	case "edit", "write", "multiedit", "write_file", "edit_file", "apply_patch", "patch", "notebookedit":
+	case "edit", "write", "multiedit", "write_file", "edit_file", "create_file", "apply_patch", "patch", "str_replace", "str_replace_editor", "notebookedit":
 		return true
 	default:
 		return false

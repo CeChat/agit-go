@@ -194,6 +194,10 @@ func NewRootCmd(app *App) *cobra.Command {
 	addMergeRemoteCommands(root, app)
 	addSecurityCommands(root, app)
 	addOpsCommands(root, app)
+	addRunSwitchCommands(root, app)
+	addViewContextCommands(root, app)
+	addAnalyticsOpsCommands(root, app)
+	addHubCollabCommands(root, app)
 
 	return root
 }

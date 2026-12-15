@@ -1,8 +1,6 @@
 package commands
 
 import (
-	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"os/signal"
@@ -16,7 +14,6 @@ import (
 	"github.com/CeChat/agit-go/internal/adapter/omp"
 	"github.com/CeChat/agit-go/internal/domain/meta"
 	"github.com/CeChat/agit-go/internal/domain/repo"
-	"github.com/CeChat/agit-go/internal/domain/secrets"
 	"github.com/CeChat/agit-go/internal/domain/store"
 	"github.com/CeChat/agit-go/internal/exitcode"
 	"github.com/CeChat/agit-go/internal/infra"
@@ -272,70 +269,6 @@ func addOpsCommands(root *cobra.Command, app *App) {
 
 func buildMCPServer(app *App) *mcp.Server {
 	srv := mcp.NewServer("agit-go", Version)
-
-	srv.RegisterTool(mcp.ToolDef{
-		Name:        "agit_status",
-		Description: "List all adopted agent sessions in the local agit store",
-		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
-	}, func(ctx context.Context, args json.RawMessage) (mcp.ToolResult, error) {
-		links, err := store.List()
-		if err != nil {
-			return mcp.ErrorResult(err.Error()), nil
-		}
-		return mcp.JSONResult(links), nil
-	})
-
-	srv.RegisterTool(mcp.ToolDef{
-		Name:        "agit_discover",
-		Description: "Discover native sessions on disk for a runtime (e.g. omp, claude-code, codex, pi) or all runtimes",
-		InputSchema: map[string]any{"type": "object", "properties": map[string]any{"runtime": map[string]any{"type": "string"}}},
-	}, func(ctx context.Context, args json.RawMessage) (mcp.ToolResult, error) {
-		var p struct {
-			Runtime string `json:"runtime"`
-		}
-		_ = json.Unmarshal(args, &p)
-		var out []adapter.SessionRef
-		if p.Runtime != "" {
-			ad, err := adapter.Get(p.Runtime)
-			if err != nil {
-				return mcp.ErrorResult(err.Error()), nil
-			}
-			out, _ = ad.Discover()
-		} else {
-			for _, reg := range adapter.All() {
-				items, _ := reg.Create().Discover()
-				out = append(out, items...)
-			}
-		}
-		return mcp.JSONResult(out), nil
-	})
-
-	srv.RegisterTool(mcp.ToolDef{
-		Name:        "agit_scan",
-		Description: "Scan a saved session ref (owner/repo@branch) for secrets",
-		InputSchema: map[string]any{"type": "object", "properties": map[string]any{"ref": map[string]any{"type": "string"}}, "required": []string{"ref"}},
-	}, func(ctx context.Context, args json.RawMessage) (mcp.ToolResult, error) {
-		var p struct {
-			Ref string `json:"ref"`
-		}
-		if err := json.Unmarshal(args, &p); err != nil || p.Ref == "" {
-			return mcp.ErrorResult("ref is required"), nil
-		}
-		target, err := app.ResolveTarget(p.Ref)
-		if err != nil {
-			return mcp.ErrorResult(err.Error()), nil
-		}
-		rp, err := repo.Open(target.Owner, target.Repo)
-		if err != nil {
-			return mcp.ErrorResult(err.Error()), nil
-		}
-		sess, err := rp.ShowSession(ctx, target.Branch)
-		if err != nil {
-			return mcp.ErrorResult(err.Error()), nil
-		}
-		findings := secrets.Default().ScanSession(sess)
-		return mcp.JSONResult(map[string]any{"count": len(findings), "findings": findings}), nil
-	})
-
+	RegisterAllMCPTools(srv, app)
 	return srv
 }
