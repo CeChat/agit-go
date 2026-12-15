@@ -1,94 +1,208 @@
-# OMP (`oh-my-pi` v19.6.1) Integration Guide
+# OMP (`oh-my-pi` v19.6.1) Multi-Agent & Pi Interoperability Guide
 
-`omp` (`oh-my-pi`, alias `oh-my-pi`) is a **first-class runtime** in **aggo** (`v0.3.3`, `github.com/CeChat/agit-go`, `internal/adapter/omp/omp.go`). It supports full OMP v19.6.1 discovery (including recursive multi-agent sub-sessions), lossless parsing and restoration, `activeLeafId` off-branch tracking, full message role coverage, cross-runtime IR rendering, automatic turn-end snapshotting via `agit-hook.mjs`, live `agent-git.com` Layout v1 push (verified on real multi-agent parent + child sessions), and Remote Control (`aggo rc`) supervision with steering.
+`omp` (`oh-my-pi`, alias `oh-my-pi`) is a **first-class runtime** in **aggo v0.3.4** (`github.com/CeChat/agit-go`, `internal/adapter/omp/omp.go`). It provides lossless OMP v19.6.1 discovery (including recursive multi-agent sub-sessions), `activeLeafId` branch reconstruction, automatic OMP-vs-Pi disambiguation in shared environments, zero-loss cross-runtime resume (to Pi, Codex, Claude Code, and OpenCode), turn-end auto-save hooks, and live Remote Control (`aggo rc`) supervision.
 
 ---
 
-## 1. Directory, Profile & CWD Bucket Resolution
+## 1. OMP v19.6.1 Session Layout, Subagents & Pi Disambiguation
 
-`omp.AgentDir()` resolves the active OMP configuration directory with strict precedence so isolated profiles (`OMP_PROFILE`) never collide with the default agent or upstream `pi` directories.
+The diagram below shows how **aggo** resolves OMP v19.6.1 transcripts on disk, separates them cleanly from plain Pi transcripts in shared `PI_CODING_AGENT_DIR` environments, walks `activeLeafId` without losing off-branch metadata, and discovers nested subagent runs via `DiscoverSubSessions()`.
 
 ```mermaid
-flowchart TD
-    START["omp.AgentDir() / omp.Discover()"] --> P{"OMP_PROFILE set AND != 'default'?"}
-    P -- "Yes" --> PROF["~/.omp/profiles/<OMP_PROFILE>/agent"]
-    P -- "No" --> PI{"PI_CODING_AGENT_DIR set?"}
-    PI -- "Yes" --> PIDIR["$PI_CODING_AGENT_DIR"]
-    PI -- "No" --> DEF["~/.omp/agent"]
+flowchart TB
+    subgraph EnvDisambig["Shared-Env Disambiguation (OMP vs Pi)"]
+        ENV["PI_CODING_AGENT_DIR / PI_CODING_AGENT_SESSION_DIR"]
+        HOMECHECK{"Path inside ~/.omp ?"}
+        SIGCHECK{"Has OMP-exclusive signature? (title, activeLeafId, session_init, model_usage, sampling_change, credential_pin, bashExecution, forkTrigger, runtime: omp)"}
+        OMPOWN["Claimed ONLY by omp adapter"]
+        PIOWN["Claimed ONLY by pi adapter (plain session v3 JSONL)"]
 
-    PROF --> ADIR["Resolved <agent_dir>"]
-    PIDIR --> ADIR
-    DEF --> ADIR
+        ENV --> HOMECHECK
+        HOMECHECK -- "Yes" --> OMPOWN
+        HOMECHECK -- "No (Shared Dir)" --> SIGCHECK
+        SIGCHECK -- "Yes" --> OMPOWN
+        SIGCHECK -- "No" --> PIOWN
+    end
 
-    ADIR --> SESS["<agent_dir>/sessions/<encoded-cwd>/*.jsonl + <stem>/<AgentId>.jsonl"]
-    ADIR --> SKILL["<agent_dir>/skills/agit/SKILL.md"]
-    ADIR --> EXT["<agent_dir>/extensions/agit-hook.mjs"]
+    subgraph FileFormat["OMP v19.6.1 Transcript Layout (.jsonl)"]
+        SLOT["Line 1: 256-Byte Title Slot ('type: title', 'v: 1', 'pad', '\\n')"]
+        HDR["Line 2: Session Header ('type: session', 'version: 3', 'id', 'cwd')"]
+        TREE["Line 3+: Branching id/parentId Tree Entries"]
+        OFF["Off-Branch Metadata (model_usage, sampling_change, credential_pin) carrying activeLeafId"]
+        ACTIVE["Resolved Active Branch (Walk activeLeafId -> Root, Reverse, Merge Non-Tree Entries)"]
 
-    FLAT["Flat Session Dirs: $OMP_SESSION_DIR & $PI_CODING_AGENT_SESSION_DIR"] --> DISC["Discover() Recursively Merges & Sorts by UpdatedAt Desc"]
-    SESS --> DISC
+        SLOT --> HDR --> TREE
+        TREE --> ACTIVE
+        OFF -. "Preserves activeLeafId pointer without hijacking leaf" .-> ACTIVE
+    end
+
+    subgraph SubSessions["Multi-Agent Sub-Sessions (DiscoverSubSessions)"]
+        PARENT["Parent Transcript: <ts>_<session-id>.jsonl"]
+        SUBDIR["Sibling Directory: <stem>/ (depth <= 16, symlinks & __advisor* skipped)"]
+        CHILD1["<stem>/<AgentId>.jsonl (SubSessionRef: Agent, Task, ParentToolCallID)"]
+        CHILD2["<stem>/<AgentId>/<NestedChild>.jsonl"]
+        ABORT["Abort Markers: .aborted / .tombstone -> Aborted: true"]
+
+        PARENT --> SUBDIR
+        SUBDIR --> CHILD1
+        CHILD1 --> CHILD2
+        CHILD1 -.-> ABORT
+    end
+
+    OMPOWN --> FileFormat
+    OMPOWN --> SubSessions
 ```
-
-### OMP v19.6.1 CWD Bucket Encoding (`EncodeSessionDirName`)
-
-Per-project session folders follow OMP v19.6.1 `session-paths.ts` encoding (with `SessionDirNames()` also scanning legacy `--<cwd-slug>--` buckets):
-- Under `os.TempDir()`: `-tmp` or `-tmp-<rel-slug>`
-- Under `os.UserHomeDir()`: `-` or `-<rel-slug>` (e.g. `/home/alice/src/agit-go` -> `<agent_dir>/sessions/-src-agit-go/<timestamp>_<session-id>.jsonl`)
-- Otherwise: `--<CwdSlug(cwd)>--` (leading `/` or `\` trimmed; `/`, `\`, `:` replaced with `-`)
 
 ---
 
-## 2. Transcript Format: 256-Byte Title Slot (`v: 1`) & `activeLeafId` Tree
+## 2. Directory, Profile & CWD Bucket Resolution
 
-OMP v19.6.1 JSONL transcripts combine a **fixed-width 256-byte title header slot (`v: 1`)** (for O(1) in-place title updates) with a **branching `id`/`parentId` DAG** that tracks `activeLeafId` across off-branch metadata records.
+`omp.AgentDir()` resolves the active OMP configuration directory with strict precedence so isolated profiles never collide with default OMP or upstream `pi` directories:
 
-```mermaid
-flowchart TD
-    subgraph FileLayout["OMP v19.6.1 JSONL File Structure"]
-        L1["Line 1: 256-Byte Title Slot {'type':'title','v':1,'title':'...','updatedAt':'...','pad':'...'} + '\\n'"]
-        L2["Line 2: Session Header {'type':'session','version':3,'id':'...','cwd':'...'}"]
-        L3["Line 3+: Tree Entries with id & parentId + Off-Branch Entries (activeLeafId)"]
-        L1 --> L2 --> L3
-    end
+1. **`OMP_PROFILE`** (when set and not `"default"`): `~/.omp/profiles/<OMP_PROFILE>/agent`
+2. **`PI_CODING_AGENT_DIR`** (when set and non-empty): `$PI_CODING_AGENT_DIR`
+3. **Default**: `~/.omp/agent`
 
-    subgraph Tree["Branching id/parentId Tree Reconstruction"]
-        N1["n000001 (user: 'Fix parser') parentId=null"]
-        N2["n000002 (assistant: toolCall / task) parentId=n000001"]
-        N3A["n000003a (Abandoned Branch) parentId=n000002"]
-        N3B["n000003b (Active Branch) parentId=n000002"]
-        N4["n000004 (Active Leaf via activeLeafId or leafId) parentId=n000003b"]
+In addition to `<agent_dir>/sessions/`, `omp.Discover()` scans optional flat session directories configured via `OMP_SESSION_DIR` and `PI_CODING_AGENT_SESSION_DIR`.
 
-        N1 --> N2
-        N2 --> N3A
-        N2 --> N3B
-        N3B --> N4
-    end
+### CWD Bucket Encoding (`EncodeSessionDirName`)
 
-    L3 --> Tree
-    N4 -. "Walk parentId -> Root (cycle-guarded), Reverse to Root->Leaf" .-> IR["Normalized adapter.Session IR (Active Branch Only)"]
-```
+Per-project folders under `<agent_dir>/sessions/` match OMP v19.6.1 `session-paths.ts` (and `SessionDirNames()` also scans legacy `--<cwd-slug>--` buckets):
 
-### Key Parsing & Rendering Rules
-
-- **Backward compatibility**: `omp.Adapter.Parse()` accepts modern OMP v19.6.1 `v: 1` title slots, legacy space-padded title slots, and legacy files starting directly with `{"type":"session","version":3,...}`.
-- **UTF-8 safe 256-byte Title Slot (`FormatTitleSlot`)**: Strips NULs and invalid UTF-8, collapses whitespace, truncates `title` on UTF-8 rune boundaries if needed, fills `"pad"` so the JSON line is exact `255` bytes, and appends `\n` (exact total: `256` bytes) with `v: 1` and RFC 3339 `updatedAt`.
-- **`activeLeafId` off-branch tracking**: Off-branch entries such as `model_usage`, `sampling_change`, and `credential_pin` carry `activeLeafId` so appending them never truncates or hijacks the active conversation leaf. Legacy `{"type":"leaf","leafId":"..."}` markers remain supported, and non-tree entries (such as `session_init`) are preserved in original line order.
-- **Lossless same-runtime install vs. cross-runtime render**: `aggo resume owner/repo@branch --as omp` writes native transcript bytes **verbatim** when the stored session originated from `omp`. When converting from another runtime (e.g. `claude-code` or `codex`), `omp.Adapter.Render()` synthesizes a valid 256-byte `v: 1` title slot, Unix ms timestamps, `version: 3` session header, FIFO `toolCallId` pairing, and `n000001`..`nNNNNNN` linked nodes.
-
-### Multi-Agent (`task`) & Full Message Role Support (OMP v19.6.1)
-
-- **Parallel `task` subagents & recursive sub-sessions**:
-  - `Parse()` extracts `task` subagent result summaries along with artifact, patch, and child session paths from tool results.
-  - `DiscoverSubSessions(sessionPath)` recursively traverses `<session_stem>/<AgentId>.jsonl` (and nested `<AgentId>/<Child>.jsonl` up to depth 16, skipping symlinks and `__advisor*` transcripts), returning `SubSessionRef` records with `Agent`, `Task`, `ParentToolCallID`, and `Aborted` status (`.aborted` / `.tombstone` markers). `Discover()` surfaces both parent and nested child sessions automatically.
-- **Full message roles & content blocks**:
-  - Parses `bashExecution`, `pythonExecution`, `branchSummary`, `compactionSummary`, `fileMention`, `/tan` custom messages, `steering: true` mid-turn interjections, `redactedThinking`, `anthropicServerTool`, and multimodal content blocks into the unified `adapter.Session` IR.
+- **Under `os.TempDir()`**: `-tmp` or `-tmp-<rel-slug>`
+- **Under `os.UserHomeDir()`**: `-` or `-<rel-slug>` (e.g. `/home/alice/src/auth-service` -> `<agent_dir>/sessions/-src-auth-service/<ts>_<id>.jsonl`)
+- **Anywhere else**: `--<CwdSlug(cwd)>--` (leading `/` or `\` trimmed; `/`, `\`, `:` replaced with `-`)
 
 ---
 
-## 3. `aggo setup --runtime omp` & Auto-Save Hook Lifecycle
+## 3. OMP vs Pi Interoperability & Signature Disambiguation
 
-Running `aggo setup --runtime omp` installs two files into your active `<agent_dir>`:
-1. `<agent_dir>/skills/agit/SKILL.md` — teaches `omp` how to use `aggo` commands.
-2. `<agent_dir>/extensions/agit-hook.mjs` — registers `agent_end` and `turn_end` listeners that trigger background snapshots without blocking the agent.
+Because OMP (`oh-my-pi`) and Pi (`pi-coding-agent`) both read `PI_CODING_AGENT_DIR` and `PI_CODING_AGENT_SESSION_DIR` and share `session` format `version: 3`, **aggo** enforces **zero-overlap ownership** during `Discover()` and unqualified `aggo import <session-id>` (verified in `internal/adapter/all/disambiguation_roundtrip_test.go`):
+
+| Location | File Content | Claimed By |
+| :--- | :--- | :--- |
+| Inside `~/.omp/**` (including legacy files without a title slot) | Any valid session v3 JSONL | **`omp` only** (`pi` ignores `~/.omp`) |
+| Inside `~/.pi/**` (default Pi home) | Plain session v3 JSONL | **`pi` only** |
+| Shared `PI_CODING_AGENT_DIR` or `PI_CODING_AGENT_SESSION_DIR` (outside `~/.omp`) | Contains any OMP-exclusive signature in the first 40 lines | **`omp` only** |
+| Shared `PI_CODING_AGENT_DIR` or `PI_CODING_AGENT_SESSION_DIR` (outside `~/.omp`) | Plain Pi session v3 (`session`, `session_info`, `message`, etc.) | **`pi` only** |
+
+### OMP-Exclusive Signatures (`isOMPRecordSignature`)
+
+Both `internal/adapter/omp/omp.go` and `internal/adapter/pi/pi.go` agree on the exact same signature set:
+- Any record carrying an **`activeLeafId`** field.
+- Record `type` in: `title`, `title_change`, `session_init`, `service_tier_change`, `model_usage`, `model_preset`, `sampling_change`, `mode_change`, `reset_boundary`, `ttsr_injection`, `credential_pin`.
+- `type: "session"` with a non-empty `forkTrigger` or a `runtime` field identifying `omp` / `oh-my-pi`.
+- `type: "message"` with `message.role` in: `bashExecution`, `pythonExecution`, `hookMessage`, `fileMention`, `branchSummary`, `compactionSummary`.
+
+---
+
+## 4. Transcript Format Details
+
+### 256-Byte Title Slot (`v: 1`)
+`omp.FormatTitleSlot()` writes Line 1 as an exact 256-byte JSON line (`255` UTF-8 bytes + `\n`) for O(1) in-place title updates:
+- Strips NULs and invalid UTF-8, collapses whitespace, and truncates `title` on rune boundaries if needed.
+- Pads `"pad"` to exact `256` bytes total, with `"v": 1` and RFC 3339 `"updatedAt"`.
+- `omp.Adapter.Parse()` accepts modern `v: 1` title slots, legacy space-padded title slots, and legacy transcripts starting directly with `{"type":"session","version":3,...}`.
+
+### `activeLeafId` & Off-Branch Metadata
+- Normal tree entries advance `lastSelfSelectedID` and supersede any earlier leaf pointer.
+- Off-branch metadata records (`model_usage`, `sampling_change`, `credential_pin`) carry `activeLeafId` pointing to the active conversation leaf so appending telemetry never truncates or hijacks the active branch.
+- `Parse()` walks `parentId` from the resolved leaf back to root (with cycle protection), reverses to root-to-leaf order, and merges non-tree entries (such as `session_init` without `id`) in original line order.
+
+### Full Message Roles & Multi-Agent `task` Support
+- **Roles & blocks**: Parses `bashExecution`, `pythonExecution`, `branchSummary`, `compactionSummary`, `fileMention`, `/tan` custom messages, `steering: true` / `interjection: true` mid-turn user interjections, `thinking` / `redactedThinking`, `anthropicServerTool`, and multimodal content blocks into `adapter.Session`.
+- **Recursive sub-sessions**: `DiscoverSubSessions(sessionPath)` walks `<session_stem>/<AgentId>.jsonl` and nested `<AgentId>/<Child>.jsonl` up to depth `16`, skipping symlinks and `__advisor*` transcripts. Each `SubSessionRef` captures `Agent`, `Task`, `ParentToolCallID`, and `Aborted` (detected via `.aborted` or `.tombstone` sibling markers).
+
+---
+
+## 5. Practical Walkthroughs
+
+### Walkthrough A: Capture an OMP Multi-Agent Run + Child Subagent Sessions
+
+When OMP delegates parallel work via the `task` tool, it writes a parent transcript (`<ts>_<parent-id>.jsonl`) and child transcripts under `<ts>_<parent-id>/<AgentId>.jsonl`. Both appear automatically in `aggo import --from omp`.
+
+```bash
+# 1. Install OMP skill & background auto-save hook once
+aggo setup --runtime omp
+
+# 2. Initialize a session repository in your project directory
+aggo init acme/auth-service --auto-save
+
+# 3. Discover the parent run and all nested subagent sessions
+aggo import --from omp
+
+# 4. Adopt the parent multi-agent session onto main
+aggo import omp-parent-001 --from omp --onto acme/auth-service@main -m "Capture parent auth audit"
+
+# 5. Optionally adopt a specific child subagent (e.g., security reviewer) onto its own branch
+aggo import omp-child-reviewer --from omp --onto acme/auth-service@subagent-reviewer -m "Capture reviewer subagent"
+
+# 6. Push both branches to Hub
+aggo push acme/auth-service@main
+aggo push acme/auth-service@subagent-reviewer
+```
+
+### Walkthrough B: Inspect Tool & Subagent Activity
+
+Use `aggo`'s inspection commands to audit every `task` delegation, `bashExecution`, file edit, and mid-turn steering interjection without opening raw JSONL:
+
+```bash
+# High-level turn and tool breakdown (prompts, interjections, replies, tools, edits)
+aggo activity acme/auth-service@main
+
+# Read the full normalized transcript including task/bash/edit tool outputs
+aggo show acme/auth-service@main --tools
+
+# Open the interactive TUI viewer (or jump directly to turn 4)
+aggo view acme/auth-service@main
+aggo view acme/auth-service@main --turn 4 --plain
+
+# List every file touched or edited during the multi-agent run
+aggo file acme/auth-service@main
+
+# Compare the parent session against a forked or subagent branch
+aggo diff acme/auth-service@main subagent-reviewer
+
+# Generate a redacted LLM handoff summary for another teammate or agent
+aggo context acme/auth-service@main --max-turns 10 --redact
+```
+
+### Walkthrough C: Resume an OMP Session Inside Pi, Codex, Claude Code, or OpenCode
+
+**aggo** guarantees zero-loss conversation and tool-chain translation across `omp`, `pi`, `codex`, `claude-code`, and `opencode` (verified end-to-end in `TestOMPMultiAgentRichCrossRuntimeRoundTrip`, including `task` results, `bashExecution` outputs, steering interjections, and multi-tool FIFO `toolCallId` pairing).
+
+- **Same runtime (`--as omp`)**: Writes the original OMP JSONL bytes **verbatim** (100% lossless, preserving full tree history and title slot).
+- **Cross-runtime (`--as pi|codex|claude-code|opencode`)**: Renders the normalized IR into the target runtime's native session format, installs it into that runtime's session store, and prints the exact launch command.
+
+```bash
+# Lossless resume back into OMP
+aggo resume acme/auth-service@main --as omp
+# -> omp --session '/home/.../.omp/agent/sessions/-src-auth-service/<ts>_<id>.jsonl'
+
+# Continue the same OMP session inside Pi (pi-coding-agent)
+aggo resume acme/auth-service@main --as pi --prompt "Verify remaining edge cases"
+# -> pi --session '/home/.../.pi/agent/sessions/--...--/<ts>_<id>.jsonl' 'Verify remaining edge cases'
+
+# Hand off to Claude Code
+aggo resume acme/auth-service@main --as claude-code
+
+# Hand off to Codex CLI
+aggo resume acme/auth-service@main --as codex
+
+# Hand off to OpenCode
+aggo resume acme/auth-service@main --as opencode
+
+# Or auto-fork a writable branch from a tag before resuming
+aggo run acme/auth-service@v1 --as claude-code --branch claude-followup
+```
+
+---
+
+## 6. Auto-Save Hook Lifecycle (`aggo setup --runtime omp`)
+
+Running `aggo setup --runtime omp` installs two files into your resolved `<agent_dir>`:
+1. `<agent_dir>/skills/agit/SKILL.md` — teaches `omp` how to call `aggo`.
+2. `<agent_dir>/extensions/agit-hook.mjs` — listens for `turn_end` and `agent_end` events and spawns a detached background hook without blocking OMP.
 
 ```mermaid
 sequenceDiagram
@@ -99,57 +213,22 @@ sequenceDiagram
     participant Store as "$AGIT_HOME/store & repos/"
 
     User->>OMP: Complete a prompt / turn
-    OMP->>Hook: Emit "turn_end" or "agent_end" (ctx.sessionId, ctx.sessionPath, ctx.cwd)
-    Hook->>CLI: Detached spawn (stdio: ignore, unref) with AGIT_SESSION_ID / AGIT_SESSION_PATH
+    OMP->>Hook: Emit "turn_end" or "agent_end" (sessionId, sessionPath, cwd)
+    Hook->>CLI: Detached spawn (stdio: ignore, unref)
     CLI->>Store: Lookup adopted link (store.Get / store.FindByPath)
     alt Session is adopted
-        CLI->>Store: Read native JSONL -> omp.Parse() -> rp.CommitSession("auto-save (omp hook)")
+        CLI->>Store: Parse native JSONL -> CommitSession ("auto-save (omp hook)")
         CLI->>Store: Update Link.LastCommit & Link.LastTurnHash
     else Session is NOT adopted
-        CLI-->>Hook: Silent no-op (exit 0, never disrupts OMP)
+        CLI-->>Hook: Silent no-op (exit 0)
     end
-```
-
-### Quick Setup & Adoption Workflow
-
-```bash
-# 1. Install OMP skill and auto-save hook
-aggo setup --runtime omp
-
-# 2. Initialize a session repo and bind the current working directory
-aggo init myuser/my-project --auto-save
-
-# 3. List discovered OMP sessions (parent and nested multi-agent sub-sessions)
-aggo import --from omp
-
-# 4. Adopt a specific OMP session (or child sub-session)
-aggo import <session-id> --from omp --onto myuser/my-project@main
-
-# 5. Resume any saved session directly inside OMP
-aggo resume myuser/my-project@main --as omp
-# Prints: omp --session '/home/.../.omp/agent/sessions/-.../<ts>_<id>.jsonl'
 ```
 
 ---
 
-## 4. Live Remote Control (`aggo rc`) Supervision for `omp`
+## 7. Live Remote Control (`aggo rc`) Supervision for OMP
 
-`agitd` (`internal/rc/harness.go`) natively supervises `omp` in RPC mode with full support for resume, live mid-turn steering (`SupportsSteer: true`), model selection (`SupportsModels: true`), and all five `PermissionMode` levels.
-
-```mermaid
-flowchart LR
-    CLIENT["CLI / Remote Viewer (HTTP /rpc or WS /ws)"]
-    DAEMON["aggo rc start (agitd HTTP/WS Server)"]
-    SUP["rc.Supervisor (Thread-Safe Session Manager + Permission Guard)"]
-    OMP["omp --mode rpc (Env: AGIT_RC_SUPERVISED_HOOK=1, OMP_PERMISSION_MODE=<mode>)"]
-
-    CLIENT <--> DAEMON
-    DAEMON <--> SUP
-    SUP -- "BuildHarnessSpec + stdin/RPC" --> OMP
-    OMP -- "TurnEvent stream -> session.turn_event" --> SUP
-```
-
-### `omp` Harness Flags by `PermissionMode` (`internal/rc/harness.go`)
+`agitd` (`internal/rc/harness.go`) natively supervises `omp` in RPC mode with resume, live mid-turn steering (`SupportsSteer: true`), model selection (`SupportsModels: true`), and all five `PermissionMode` levels.
 
 Every supervised `omp` process launches with `omp --mode rpc`, `AGIT_RC_SUPERVISED_HOOK=1`, and `OMP_PERMISSION_MODE=<mode>` (plus `--session <path-or-id>` when resuming and `--model <model>` when specified):
 
@@ -161,9 +240,9 @@ Every supervised `omp` process launches with `omp --mode rpc`, `AGIT_RC_SUPERVIS
 | `auto` | `3` | `--permission-mode auto` |
 | `bypass` | `4` (dangerous) | `--permission-mode bypass --yolo` |
 
-Check live `omp` availability and daemon status anytime:
-
 ```bash
-aggo rc status
+# Start the local Remote Control daemon and inspect live OMP capabilities
 aggo rc start --addr 127.0.0.1:8787
+aggo rc status
+aggo rc capabilities
 ```

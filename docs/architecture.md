@@ -1,50 +1,49 @@
 # aggo Architecture Guide
 
-This document details the internal architecture of **aggo** (`v0.3.3`, `github.com/CeChat/agit-go`), the Go implementation of Agent-Git: its strict layered package design, `agent-git.com` byte-compatible Storage Layout v1, persistent Hub OAuth rolling token refresh, deterministic SHA-256 turn hash chain, cross-runtime Intermediate Representation (IR) pipeline, and CI/Release build and verification pipeline.
+This document describes the internal architecture of **aggo** (`v0.3.4`, `github.com/CeChat/agit-go`), the pure-Go implementation of Agent-Git. It covers the layered package boundaries, `agent-git.com` byte-compatible Storage Layout v1 and canonicalization pipeline, persistent Hub authentication with rolling refresh-token rotation, zero-CGO runtime discovery and OMP/Pi disambiguation, deterministic turn hash chains, cross-runtime Intermediate Representation (IR) conversion, and the static CI/release verification pipeline.
 
----
+## 1. Layered Package & Dataflow Architecture
 
-## 1. Layered Package Architecture
-
-`aggo` enforces a strict top-down dependency graph so domain logic remains pure, deterministic, and testable without terminal side effects.
+`aggo` enforces a strict top-down dependency graph so all core domain logic stays pure, deterministic, and unit-testable without terminal I/O or network side effects.
 
 ```mermaid
 flowchart TB
     subgraph Entry["Entry Layer"]
-        MAIN["cmd/aggo/main.go"]
+        MAIN["cmd/aggo/main.go (Bootstrap & Adapter Registration)"]
     end
 
     subgraph CLI["CLI & Presentation Layer"]
-        CMDS["internal/commands (Cobra Tree + MCP Wiring)"]
-        UI["internal/ui (JSON v2 Envelope, Theme, Tables, Markdown)"]
-        TUI["internal/tui (Interactive Picker & Viewer)"]
-        EXIT["internal/exitcode (Semantic Codes 0..8)"]
+        CMDS["internal/commands (Cobra Command Tree & MCP Wiring)"]
+        UI["internal/ui (JSON v2 Envelope, Theme, Tables, Transcripts)"]
+        TUI["internal/tui (Interactive Session Picker & Viewer)"]
+        EXIT["internal/exitcode (Semantic Exit Codes 0..8)"]
     end
 
     subgraph Services["Protocol & Remote Services"]
-        HUB["internal/hub (Hub HTTP API + Auto-Refresh + Git Transport)"]
+        HUB["internal/hub (Hub REST Client, Auto-Refresh & Git Transport)"]
         MCP["internal/mcp (Stdio JSON-RPC 2.0 Server)"]
         RC["internal/rc (agitd HTTP/WS Daemon, Supervisor, Harness, Tunnel)"]
-        PROTO["internal/protocol (RC Wire Types & PermissionMode)"]
+        PROTO["internal/protocol (RC Wire Frames & PermissionMode)"]
     end
 
     subgraph Domain["Pure Domain Layer (Zero stdout/stderr)"]
-        REPO["domain/repo (Git-backed Session Operations)"]
-        STOR["domain/storage (Layout v1 Writer + v0/Legacy Reader)"]
-        META["domain/meta (SessionMeta + Ed25519 Signing)"]
-        TURN["domain/turn (Turn Splitting + SHA-256 Chain + Diff)"]
-        INST["domain/install (Same-Runtime vs Cross-Runtime Install)"]
-        SEC["domain/secrets + domain/redact + domain/privacy"]
-        STATE["domain/store + domain/workspace + domain/refs + domain/query + domain/transcript + domain/text"]
+        REPO["internal/domain/repo (Git-Backed Session Operations)"]
+        STOR["internal/domain/storage (Layout v1 Writer + v0/Legacy Reader)"]
+        TRANS["internal/domain/transcript (Canonical JSON & WireEnvelope)"]
+        META["internal/domain/meta (SessionMeta & Ed25519 Signing)"]
+        TURN["internal/domain/turn (Turn Splitting, SHA-256 Chain & Diff)"]
+        INST["internal/domain/install (Lossless & Cross-Runtime Install)"]
+        SEC["internal/domain/secrets + redact + privacy (Scan, Scrub, AEAD)"]
+        STATE["internal/domain/store + workspace + refs + query + text"]
     end
 
     subgraph Adapters["Runtime Adapter Layer"]
-        REG["internal/adapter (Session IR + Global Registry)"]
-        ALL["internal/adapter/all (16 Registered Adapters, OMP v19.6.1)"]
+        REG["internal/adapter (Session IR & Global Registry)"]
+        ALL["internal/adapter/all (16 Registered Runtime Adapters)"]
     end
 
     subgraph Infra["Infrastructure Layer"]
-        INF["internal/infra (AGIT_HOME, config.json, credentials.json, Git exec, Locks)"]
+        INF["internal/infra (AGIT_HOME, config.json, credentials.json, Git, Locks)"]
     end
 
     MAIN --> ALL
@@ -63,6 +62,7 @@ flowchart TB
     REPO --> STOR
     REPO --> META
     REPO --> TURN
+    STOR --> TRANS
     STOR --> META
     STOR --> TURN
     STOR --> REG
@@ -77,176 +77,200 @@ flowchart TB
     ALL --> REG
 ```
 
-### Key Architectural Guarantees
+### Why These Boundaries Exist
 
-- **Zero stdout in `internal/domain/`**: Every package under `internal/domain/` returns structured Go values and typed errors. Formatting for humans or `--json` happens exclusively in `internal/commands` and `internal/ui`.
-- **Single-source Git abstraction**: All Git invocations route through `internal/infra/git.go` and per-repository locking in `internal/infra/lock.go`.
-- **Isolated local state**: All persistent state lives under `$AGIT_HOME` (default `~/.agit`):
-  - `$AGIT_HOME/config.json` — user config (`hub.url`, `default.runtime`, `default.repo`, `auto_push`)
-  - `$AGIT_HOME/credentials.json` — Hub `access_token`, `refresh_token`, `expires_at`, and `refresh_expires_at` (`0600`)
-  - `$AGIT_HOME/keys/signing.key` — machine Ed25519 private seed (`0600`)
-  - `$AGIT_HOME/keys/vault.key` — local AES-256 vault device key (`0600`)
-  - `$AGIT_HOME/secret-vault.json` — encrypted low-entropy secret dictionary (authenticated with `vaultAAD` and PBKDF2-HMAC-SHA256)
-  - `$AGIT_HOME/store/` — adopted session links (`store.Link`)
-  - `$AGIT_HOME/repos/<owner>/<repo>/` — Git repositories storing versioned sessions
-  - `$AGIT_HOME/rc/daemon.json` — active `agitd` PID and bind address
+- **Pure domain packages (`internal/domain/*`)**: Domain packages never write to `stdout` or `stderr`; they return typed structs and sentinel errors. Human rendering, color themes, and `--json` v2 envelopes live exclusively in `internal/commands` and `internal/ui`, so the exact same domain functions power the CLI, TUI, and MCP server.
+- **Single-point Git & locking (`internal/infra`)**: Every Git subprocess runs through `internal/infra/git.go` with per-repository file locks (`internal/infra/lock.go`), keeping credential redaction, environment sanitization, and concurrent access consistent across commands.
+- **Consolidated local state (`$AGIT_HOME`, default `~/.agit`)**:
 
----
+| Path | Permissions | Purpose |
+| :--- | :---: | :--- |
+| `$AGIT_HOME/config.json` | `0600` | User defaults (`hub.url`, `default.runtime`, `default.repo`, `auto_push`). |
+| `$AGIT_HOME/credentials.json` | `0600` | Per-hub `access_token`, `refresh_token`, `expires_at`, and `refresh_expires_at`. |
+| `$AGIT_HOME/keys/signing.key` | `0600` | Per-machine Ed25519 private seed used to sign `session/meta.json`. |
+| `$AGIT_HOME/keys/vault.key` | `0600` | 32-byte device-local AES-256 key for the encrypted secret vault. |
+| `$AGIT_HOME/secret-vault.json` | `0600` | AES-256-GCM encrypted user secret dictionary (`aad: "agit-secret-vault-v1"`). |
+| `$AGIT_HOME/store/` | `0700` | Adopted session link records (`store.Link`). |
+| `$AGIT_HOME/repos/<owner>/<repo>/` | `0755` | Git repositories storing versioned agent sessions in Storage Layout v1. |
+| `$AGIT_HOME/rc/daemon.json` | `0600` | Active `agitd` PID, listen address, start timestamp, and version. |
 
-## 2. Storage Layout v1 (`agent-git.com` Byte-Compatible)
+## 2. Storage Layout v1 & Canonicalization Pipeline
 
-Each AgentGit repository (`$AGIT_HOME/repos/<owner>/<repo>/`) is a standard Git repository written natively in **Rust AgentGit Storage Layout v1** by `internal/domain/storage/storage.go`, while preserving read-only backward compatibility with Rust v0 (`session/log.jsonl`) and legacy Go (`session/manifest.json` + `session/events/<64hex>.json` + `session/raw.jsonl`) repositories.
-
-```mermaid
-flowchart TD
-    REPO["$AGIT_HOME/repos/<owner>/<repo>/ (Git Repository)"]
-    REPO --> GIT[".git/ (Branches, Tags, Commits, Worktrees, Remotes)"]
-    REPO --> ATTRS[".gitattributes (Managed v1: -text -merge on LOG/VIEW, -text -merge -diff on events/**)"]
-    REPO --> LOG["LOG (Ordered 40-Hex Event IDs, LF-Terminated)"]
-    REPO --> VIEW["VIEW (Resume Subset of 40-Hex Event IDs, LF-Terminated)"]
-    REPO --> SDIR["session/"]
-    REPO --> EDIR["events/ (4-Level Sharded Content-Addressed Store)"]
-
-    SDIR --> META["session/meta.json (layout: 'v1', line, kind, session: 'agit-<40hex>', Ed25519 Signed)"]
-    EDIR --> E1["events/a/b/c/d/<40hex> (Canonical Single-Line WireEnvelope + LF)"]
-
-    KEY["$AGIT_HOME/keys/signing.key (Ed25519 Seed, 0600)"] -. "meta.Sign() / meta.Verify()" .-> META
-```
-
-### Canonical Wire Format & `_object_hash` Parity (`internal/domain/transcript/transcript.go`)
-
-1. **Sharded `WireEnvelope` objects (`events/a/b/c/d/<40hex>`)**: Each event object is stored as a single compact JSON line + LF with fixed field order (`_source`, `_session_id`, `_object_hash`, `content`) so bytes remain identical across commits and machines.
-2. **Rust `serde_json`/`ryu` float canonicalization**: `transcript.CanonicalizeJSON` reproduces default Rust `serde_json` (`f64_from_parts`) and `ryu` formatting — including the `1e-5` fixed-point lower bound (formatting e.g. `5.6832e-5` as `0.000056832`) and lexicographically sorted object keys without HTML escaping — ensuring byte-identical `_object_hash` verification against `https://agent-git.com` even on high-precision cost and timing floats.
-3. **Managed `.gitattributes` byte stability**: `storage.EnsureAttributes` writes managed `# agit:storage-v1` blocks marking `LOG`, `VIEW`, and `events/**` as `-text -merge` (`-diff` on `events/**`) while preserving unrelated user rules so Git never alters line endings or auto-merges content-addressed objects.
-4. **Cryptographic provenance & fail-closed reads**:
-   - On first commit (or `aggo doctor`), `meta.LoadOrGenerateKey()` creates a per-machine Ed25519 key pair in `$AGIT_HOME/keys/signing.key` (`0600`), and `meta.Sign()` signs `session/meta.json`.
-   - `storage.ReadSession` detects layout v1 (`layout: "v1"`), validates every `LOG`/`VIEW` line as an exact 40-char lowercase hex ID, and loads `events/a/b/c/d/<40hex>`. For legacy repositories, it falls back seamlessly to legacy Go (`manifest.EventHashes` 64-char hex validation + re-hash + `RawSHA256` verification) or Rust v0 (`session/log.jsonl`).
-
-### Hub Authentication & Rolling Token Refresh (`internal/hub`, `internal/infra/credentials.go`)
-
-- **Device-code login persistence**: `aggo login` polls `POST /api/auth/device/token` on `authorization_pending` according to the server `interval`, parses `access_expires_at` / `expires_at` / `expires_in`, and persists `access_token`, `refresh_token`, and `refresh_expires_at` to `$AGIT_HOME/credentials.json` (`0600`).
-- **Proactive & reactive auto-refresh**: Before authenticated Hub API or Git smart-HTTP calls, `hub.Client` checks `Credential.NeedsRefresh(now, 60s)` and proactively calls `POST /api/auth/refresh`. On HTTP `401` or Git smart-HTTP authentication errors (`push`, `fetch`, `clone`), it automatically rotates the token pair and retries once.
-- **Concurrency & transport safety**: Refreshes are serialized via `refreshMu`, check disk first to adopt tokens already rotated by a sibling process (preventing replay of single-use refresh tokens), and redact `Authorization: Bearer` headers from Git subprocess error output.
-
----
-
-## 3. Turn Splitting & SHA-256 Hash Chain
-
-Sessions are segmented into conversational turns by `internal/domain/turn/turn.go` so branches can be diffed structurally regardless of runtime or line-number drift.
+Each AgentGit repository (`$AGIT_HOME/repos/<owner>/<repo>/`) is a standard Git repository written natively in **Storage Layout v1** (`internal/domain/storage/storage.go`), achieving byte-for-byte parity with `agent-git.com` and the Rust reference implementation while maintaining read-only backward compatibility with Rust v0 (`session/log.jsonl`) and legacy Go (`session/manifest.json` + `session/events/<64hex>.json`) repositories.
 
 ```mermaid
 flowchart LR
-    subgraph Input["Normalized adapter.Session.Events"]
-        EV0["EventUserPrompt (Turn 1)"]
-        EV1["EventToolUse + EventToolResult"]
-        EV2["EventAssistantReply"]
-        EV3["EventUserPrompt (Turn 2)"]
-        EV4["EventFileEdit + EventAssistantReply"]
+    RAW["Native Transcript (JSONL / JSON Lines)"]
+    CANON["transcript.CanonicalizeJSON (Sorted Keys, No HTML Escape, serde_json/ryu 1e-5 Float Parity)"]
+    OHASH["ObjectHash: hex(SHA-256(content))[:40] (40-Hex Content Address)"]
+    ENV["WireEnvelope: {_source, _session_id, _object_hash, content} + LF"]
+    EID["CanonicalEventID: hex(SHA-256(envelopeLine))[:40]"]
+
+    subgraph RepoTree["Git Repository Working Tree (Layout v1)"]
+        SHARD["events/a/b/c/d/<40hex> (Add-Only Immutable Object)"]
+        LOG["LOG (Ordered 40-Hex Event IDs + LF)"]
+        VIEW["VIEW (Resume Subset of LOG IDs + LF)"]
+        META["session/meta.json (layout: v1, session: agit-<40hex>, Ed25519 Signed)"]
+        ATTR[".gitattributes (Managed # agit:storage-v1 -text -merge)"]
     end
 
-    subgraph Canonical["Canonicalization (Strip Machine-Specific Line)"]
-        C1["Turn 1: parent='' + canonicalEvents[0..2]"]
-        C2["Turn 2: parent=H1 + canonicalEvents[3..4]"]
-    end
+    KEY["$AGIT_HOME/keys/signing.key (Ed25519 Seed, 0600)"]
 
-    subgraph Chain["Deterministic SHA-256 Hash Chain"]
-        H1["Turn #1 Hash: H1 = SHA256(parent='', events)"]
-        H2["Turn #2 Hash: H2 = SHA256(parent=H1, events)"]
-        HEAD["HeadTurnHash = H2 (Stored in session/meta.json)"]
-    end
-
-    EV0 --> C1
-    EV1 --> C1
-    EV2 --> C1
-    EV3 --> C2
-    EV4 --> C2
-    C1 --> H1
-    H1 --> C2
-    C2 --> H2 --> HEAD
+    RAW --> CANON --> OHASH --> ENV --> EID
+    EID --> SHARD
+    EID --> LOG
+    EID --> VIEW
+    KEY -. "meta.Sign() / meta.Verify()" .-> META
+    ENV --> META
+    RepoTree --- ATTR
 ```
 
-### Structural Branch Diffing (`turn.Diff`)
+### Canonical Wire Format & Parity Guarantees
 
-- `turn.Split(session)` begins a new `Turn` at every `EventUserPrompt` (any leading events before the first prompt are grouped into an initial turn so nothing is dropped).
-- `turn.ComputeHash(parentHash, events)` strips the runtime-specific `Line` pointer before hashing `{parent, events}` with SHA-256. Two sessions with identical conversation content produce the **exact same `HeadTurnHash`** even across different runtimes or machines.
-- `turn.Diff(base, target)` walks both hash chains from index `0` to compute:
-  - `CommonPrefix`: number of identical leading turns
-  - `DivergenceIndex`: first differing turn index (`-1` when `Identical == true`)
-  - `Removed`: turns present only in `base` after divergence
-  - `Added`: turns present only in `target` after divergence
+1. **Why `serde_json` / `ryu-rs` float parity matters (`internal/domain/transcript/transcript.go`)**: Standard Go `encoding/json` and Rust `serde_json` serialize edge-case floating-point numbers (such as high-precision token costs or timestamps) differently, which would break `_object_hash` verification against `agent-git.com`. `transcript.CanonicalizeJSON` reproduces default Rust `serde_json::de::Read::f64_from_parts` (using the `serdePow10` lookup table) and `ryu` formatting — including fixed-point notation down to `1e-5` (`1e-5 <= |f| < 1e16`, so `5.6832e-5` serializes as `0.000056832`), scientific notation with stripped leading exponent zeros outside that range, explicit `0.0` / `-0.0`, lexicographically sorted keys, and disabled HTML escaping.
+2. **Deterministic 40-hex addressing (`SHA-256[:40]`)**: Both `_object_hash` (`ObjectHash(canonicalContent)`) and the event object ID (`CanonicalEventID(envelopeLine)`) use the first 40 lowercase hex characters of SHA-256 — matching Git's 40-hex object width while avoiding SHA-1 collision weaknesses. Session root identities follow the same width: `agit-` + `hex(SHA256(cwd || 0x00 || rawData))[:40]`.
+3. **Add-only sharded event store (`events/a/b/c/d/<40hex>`)**: `storage.WriteSnapshot` validates every `LOG` and `VIEW` entry (up to `1,000,000` events), verifies that every `VIEW` event ID is reachable from `LOG`, checks existing event files for byte equality before writing (rejecting hash collisions), and publishes immutable single-line `WireEnvelope` objects atomically before updating `LOG` and `VIEW`.
+4. **Byte stability via managed `.gitattributes`**: `storage.EnsureAttributes` maintains `# agit:storage-v1 defaults` (`* text=auto eol=lf`) and `# agit:storage-v1 objects` (`LOG -text -merge`, `VIEW -text -merge`, `events/** -text -merge -diff`) while preserving unrelated user rules so Git never rewrites CRLF line endings or auto-merges content-addressed objects.
+5. **Cryptographic provenance & fail-closed reads**: `meta.LoadOrGenerateKey()` creates a per-machine Ed25519 key in `$AGIT_HOME/keys/signing.key` (`0600`) to sign `session/meta.json`. On read, `storage.ReadSession` inspects `layout` (v1 -> legacy Go manifest -> Rust v0 `session/log.jsonl`), strictly validates every 40-hex ID in `LOG`/`VIEW`, re-parses each `WireEnvelope` in canonical wire form, and verifies `CanonicalEventID(line) == id` before reconstructing the `adapter.Session`.
 
----
+## 3. Persistent Hub Auth & Auto-Refresh Flow
 
-## 4. Cross-Runtime IR Conversion Pipeline
+`internal/hub/client.go`, `internal/hub/git.go`, and `internal/infra/credentials.go` keep long-lived CLI sessions authenticated across both Hub REST API calls and Git smart-HTTP transports (`push`, `fetch`, `clone`) without requiring manual re-login when short-lived access tokens expire.
 
-`internal/domain/install/install.go` and `internal/adapter/types.go` decouple session storage from any individual AI coding agent, enabling **lossless same-runtime restore** and **cross-runtime resume** (e.g. `omp` <-> `claude-code` <-> `codex` <-> `pi`).
+```mermaid
+sequenceDiagram
+    participant User as "User / CLI (aggo)"
+    participant Client as "hub.Client (refreshMu)"
+    participant Disk as "~/.agit/credentials.json (0600)"
+    participant Hub as "AgentGit Hub (REST & Smart-HTTP)"
+
+    Note over User,Hub: Initial Device-Code Login (aggo login)
+    User->>Client: "aggo login"
+    Client->>Hub: "POST /api/auth/device/code"
+    Hub-->>Client: "device_code, user_code, verification_uri, interval"
+    Client-->>User: "Display verification_uri & user_code"
+    loop Poll every interval until approved or deadline
+        Client->>Hub: "POST /api/auth/device/token"
+        Hub-->>Client: "202 / authorization_pending -> 200 {access_token, 30d refresh_token, expires_at}"
+    end
+    Client->>Disk: "SaveCredential() atomic write (0600)"
+
+    Note over User,Hub: Proactive Pre-Expiry Refresh (60s Leeway)
+    User->>Client: "Authenticated API or Git smart-HTTP call"
+    Client->>Client: "Credential.NeedsRefresh(now, 60s)?"
+    opt NeedsRefresh == true
+        Client->>Client: "Lock refreshMu"
+        Client->>Disk: "GetCredential(baseURL) (disk-rotation guard)"
+        alt Sibling process already rotated token on disk
+            Disk-->>Client: "Adopt fresh access_token + refresh_token"
+        else Local token is still current
+            Client->>Hub: "POST /api/auth/refresh {refresh_token}"
+            Hub-->>Client: "New access_token + rotated refresh_token"
+            Client->>Disk: "SaveCredential() persist rotated pair"
+        end
+        Client->>Client: "Unlock refreshMu"
+    end
+
+    Note over User,Hub: Reactive Single Retry on HTTP 401 or Git Auth Error
+    Client->>Hub: "REST Request (Bearer) or git -c http.extraHeader=Authorization"
+    alt HTTP 401 or Git 401 / Auth Failure
+        Hub-->>Client: "401 Unauthorized"
+        Client->>Client: "RefreshAccessToken() (mutex + disk guard)"
+        Client->>Hub: "Retry Request Once with Fresh Bearer Token"
+        Hub-->>Client: "200 OK / Git Transfer Complete"
+    else Authorized
+        Hub-->>Client: "200 OK / Git Transfer Complete"
+    end
+```
+
+### Design Rationale
+
+- **Single-use refresh-token safety**: Many OAuth servers invalidate a refresh token immediately on rotation. Serializing refreshes under `refreshMu` and checking `$AGIT_HOME/credentials.json` on disk before calling `POST /api/auth/refresh` prevents concurrent `aggo` processes (for example, an editor hook and a manual `aggo push`) from replaying an already-spent refresh token and revoking the session.
+- **Unified REST + Git smart-HTTP recovery**: `Client.doJSON` handles HTTP `401` on REST endpoints, while `Client.runAuthenticatedGit` inspects Git stderr for auth failures (`http 401`, `401 unauthorized`, `authentication failed`, `could not read username`, `terminal prompts disabled`), rotates the token pair once, and retries `push`, `fetch`, or `clone` automatically.
+- **Environment override**: Setting `AGIT_TOKEN` (and optionally `AGIT_USER`) bypasses `credentials.json` for CI/CD pipelines without touching local user credentials.
+
+## 4. Runtime Discovery & Disambiguation Architecture
+
+`aggo` ships as a statically linked `CGO_ENABLED=0` binary across 5 OS/architecture targets while supporting 16 AI coding runtimes (`internal/adapter/all/all.go`). Two discovery problems require specialized architecture: reading OpenCode's SQLite database without CGO, and cleanly separating OMP (`oh-my-pi`) from Pi (`pi-coding-agent`) when both share `PI_CODING_AGENT_DIR`.
 
 ```mermaid
 flowchart TD
-    SRC["Source Native Transcript (e.g. OMP, Claude Code, Codex, Pi, OpenCode)"]
-    PARSE["Source Adapter.Parse(raw)"]
-    IR["Unified adapter.Session IR (ID, Runtime, Cwd, Title, Model, Events[])"]
-    STORE["Git Storage Layout v1 (LOG + VIEW + events/a/b/c/d/<40hex> + session/meta.json)"]
+    subgraph OpenCode["OpenCode Zero-CGO Discovery (internal/adapter/opencode/sqlite.go)"]
+        OCDB["<dataDir>/opencode.db (SQLite)"]
+        Q1{"sqlite3 CLI in PATH?"}
+        Q2{"python3 in PATH?"}
+        Q3{"opencode CLI in PATH?"}
+        S1["sqlite3 -readonly -json (10s timeout)"]
+        S2["python3 sqlite3 mode=ro URI (10s timeout)"]
+        S3["opencode session list / export + stripJSONPrefix"]
+        CACHE["<dataDir>/.aggo-cache/<id>.json (0600, mtime = time_updated)"]
+        OCPARSE["opencode.Adapter.Parse() -> SessionRef (deduplicated with file sessions)"]
 
-    SRC --> PARSE --> IR --> STORE
+        OCDB --> Q1
+        Q1 -- "Yes" --> S1 --> CACHE
+        Q1 -- "No / Fail" --> Q2
+        Q2 -- "Yes" --> S2 --> CACHE
+        Q2 -- "No / Fail" --> Q3
+        Q3 -- "Yes" --> S3 --> CACHE
+        CACHE --> OCPARSE
+    end
 
-    RESUME["aggo resume owner/repo@branch --as <target>"]
-    STORE --> RESUME
-    RESUME --> CHECK{"sourceRuntime == targetRuntime AND len(raw) > 0?"}
+    subgraph OmpPi["OMP vs Pi Shared-Directory Disambiguation (internal/adapter/omp + pi)"]
+        SCAN["Candidate .jsonl in PI_CODING_AGENT_DIR or PI_CODING_AGENT_SESSION_DIR"]
+        HOME{"Path under ~/.omp?"}
+        SIG["Inspect First 40 Lines: isOMPRecordSignature(rec)"]
+        OMP_CLAIM["Claimed by omp Adapter"]
+        PI_CLAIM["Claimed by pi Adapter"]
 
-    CHECK -- "Yes (Lossless Fast Path)" --> PASSTHROUGH["Write Native Transcript Verbatim into Target Native Store"]
-    CHECK -- "No (Cross-Runtime Path)" --> CAP{"target.Capabilities().CanRender?"}
-    CAP -- "Yes" --> RENDER["Target Adapter.Render(Session IR) -> Native Format"]
-    CAP -- "No" --> ERR["Error: Target Runtime Cannot Render"]
-
-    RENDER --> WRITE["Target Adapter.Install() -> Native Session Path"]
-    PASSTHROUGH --> LAUNCH["Target Adapter.ResumeCommand(id, path, cwd, prompt)"]
-    WRITE --> LAUNCH
+        SCAN --> HOME
+        HOME -- "Yes (isUnderOMPHome)" --> OMP_CLAIM
+        HOME -- "No (Shared Directory)" --> SIG
+        SIG -- "Has OMP Signature (activeLeafId, title/session_init/mode_change, forkTrigger, OMP roles)" --> OMP_CLAIM
+        SIG -- "No OMP Signature" --> PI_CLAIM
+    end
 ```
 
-### Unified `EventKind` Taxonomy (`internal/adapter/types.go`)
+### How Each Mechanism Works
+
+- **OpenCode zero-CGO SQLite cache (`internal/adapter/opencode/sqlite.go`)**:
+  - Linking a C SQLite driver would break zero-`GLIBC` static cross-compilation. Instead, `discoverSQLite` queries `<dataDir>/opencode.db` read-only using a 3-tier subprocess fallback (`sqlite3 -readonly -json` -> `python3` stdlib `sqlite3` with `mode=ro` -> `opencode session list` / `opencode export`, each bounded by a 10-second timeout).
+  - Exported sessions are materialized as compact single-line JSON under `<dataDir>/.aggo-cache/<sanitized-id>.json` (`0600`) with file modification time synced to `time_updated`. Subsequent discovery runs skip re-exporting unchanged sessions when the cache mtime is within 1 second of the database row's `time_updated`.
+- **OMP vs. Pi shared-directory disambiguation (`internal/adapter/omp/omp.go`, `internal/adapter/pi/pi.go`)**:
+  - Both runtimes honor `PI_CODING_AGENT_DIR` and `PI_CODING_AGENT_SESSION_DIR`. Without disambiguation, every transcript in a shared directory would be discovered twice or misattributed.
+  - **Path ownership first**: Paths under `~/.omp` (`isUnderOMPHome`) are unconditionally skipped by Pi and claimed by OMP.
+  - **Signature inspection for shared paths**: Outside `~/.omp`, both adapters scan up to the first 40 JSONL records with `isOMPRecordSignature(rec)`. A transcript is classified as OMP if any record contains `activeLeafId`, an OMP-exclusive `type` (`title`, `title_change`, `session_init`, `service_tier_change`, `model_usage`, `model_preset`, `sampling_change`, `mode_change`, `reset_boundary`, `ttsr_injection`, `credential_pin`), a `session` header with `forkTrigger` or an OMP `runtime` field, or a `message` with an OMP-exclusive role (`bashExecution`, `pythonExecution`, `hookMessage`, `fileMention`, `branchSummary`, `compactionSummary`). In shared directories, OMP requires a positive signature (`requireOMPSig = true`) and Pi rejects any positive signature, making ownership mutually exclusive.
+
+## 5. Turn Splitting, SHA-256 Hash Chain & Cross-Runtime IR
+
+### Deterministic Turn Hash Chain (`internal/domain/turn/turn.go`)
+
+- `turn.Split(session)` starts a new `Turn` on every `EventUserPrompt` (preamble events before the first prompt attach to Turn 1 so nothing is dropped).
+- `turn.ComputeHash(parentHash, events)` strips machine-specific `Line` pointers before computing `SHA-256({parent, events})`. Two sessions with identical conversation content yield the exact same `HeadTurnHash` (stored in `session/meta.json`) across machines and runtimes.
+- `turn.Diff(base, target)` walks both turn chains from index `0` to compute `CommonPrefix`, `DivergenceIndex` (`-1` when identical), `Removed`, and `Added` turns for structural branch diffs and merge/PR summaries.
+
+### Cross-Runtime Intermediate Representation (`internal/domain/install/install.go`, `internal/adapter/types.go`)
+
+When `aggo resume owner/repo@branch --as <target>` runs:
+- **Lossless fast path**: If `sourceRuntime == targetRuntime` and raw transcript bytes are present, `aggo` writes the native transcript verbatim into the target runtime's store.
+- **Cross-runtime render path**: If the target runtime differs and `target.Capabilities().CanRender` is true, `aggo` converts the normalized `adapter.Session` IR into the target runtime's native format via `target.Render()`, installs it, and builds the launch command via `target.ResumeCommand()`.
 
 | `EventKind` | Semantic Role | Included in Cross-Runtime Render |
 | :--- | :--- | :---: |
 | `user_prompt` | Primary user prompt (starts a new `Turn`) | Yes |
-| `user_interjection` | Mid-turn user steering / interjection | Yes |
+| `user_interjection` | Mid-turn user steering or interjection | Yes |
 | `assistant_reply` | Assistant natural-language response | Yes |
-| `tool_use` | Non-edit tool invocation (e.g. bash, grep, read, `task` subagent) | Yes |
-| `file_edit` | File-mutating tool invocation (`edit`, `write`, `apply_patch`, etc.) | Yes |
-| `tool_result` | Output returned by a tool call (incl. `task` subagent summaries & paths) | Yes |
+| `tool_use` | Non-edit tool invocation (`bash`, `grep`, `read`, `task` subagent) | Yes |
+| `file_edit` | File-mutating tool invocation (`edit`, `write`, `apply_patch`) | Yes |
+| `tool_result` | Output returned by a tool call (including subagent summaries and paths) | Yes |
 | `compact_summary` | Context compaction or branch summary | Yes |
 | `compact_filtered` | Filtered compaction marker | Yes |
 | `turn_end` | Turn boundary bookkeeping marker | Skipped |
-| `other` | Runtime-specific metadata (e.g. thinking blocks, labels, `session_init`) | Skipped |
+| `other` | Runtime-specific metadata (thinking blocks, labels, `session_init`) | Skipped |
 
----
+## 6. CI & Static Release Verification
 
-## 5. CI & Release Pipeline
-
-`.github/workflows/ci.yml` and `.github/workflows/release.yml` enforce race-free tests, CLI/MCP contract smoke tests, zero-`GLIBC_` static cross-compilation across 5 targets, multi-distro Linux container verification, and checksummed GitHub Releases consumed by `scripts/install.sh` and `aggo upgrade --check`.
-
-```mermaid
-flowchart LR
-    subgraph CI["CI Workflow (.github/workflows/ci.yml)"]
-        TRIG_CI["Push / PR to main"]
-        TEST["Test Job: go vet + go test -race (34 pkgs, 90.9%+) + CLI & 8-tool MCP smoke"]
-        MAT_CI["Build Matrix (5 Targets, CGO_ENABLED=0)"]
-        LINK_CI["Verify Arch & Zero-GLIBC (file + objdump -T)"]
-        DISTRO_CI["Linux Container Smoke (alpine:3, debian:11, ubuntu:24.04 + QEMU arm64)"]
-        TRIG_CI --> TEST
-        TRIG_CI --> MAT_CI --> LINK_CI --> DISTRO_CI
-    end
-
-    subgraph REL["Release Workflow (.github/workflows/release.yml)"]
-        TRIG_REL["Tag v* / agit-v* (or workflow_dispatch)"]
-        SRC_REL["Resolve Immutable Commit, Version & Prerelease Flag"]
-        MAT_REL["Build 5 Static Targets (-X internal/commands.Version)"]
-        VERIFY_REL["Arch / Zero-GLIBC + 3-Distro Container Smoke"]
-        PKG["Package aggo-<VERSION>-<target>.tar.gz + SHA256SUMS (5 entries)"]
-        PUB["GitHub Release + PATCH prerelease & make_latest"]
-        TRIG_REL --> SRC_REL --> MAT_REL --> VERIFY_REL --> PKG --> PUB
-    end
-
-    PUB --> INST["scripts/install.sh (SHA256SUMS verified)"]
-    PUB --> UPG["aggo upgrade --check (GitHub Releases API)"]
-```
+`.github/workflows/ci.yml` and `.github/workflows/release.yml` validate every commit and release tag with:
+- **Race-checked test suite**: `go vet` and `go test -race` across all packages, plus CLI and 8-tool MCP stdio smoke tests.
+- **Zero-`GLIBC` static cross-compilation**: `CGO_ENABLED=0` builds across 5 OS/architecture targets, verified with `file` and `objdump -T` to guarantee no dynamic glibc dependencies.
+- **Multi-distro Linux container smoke tests**: Executed against `alpine:3`, `debian:11`, and `ubuntu:24.04` (including QEMU `arm64`).
+- **Checksummed GitHub Releases**: Packaged as `aggo-<VERSION>-<target>.tar.gz` with a verified `SHA256SUMS` manifest consumed by `scripts/install.sh` and `aggo upgrade --check`.
