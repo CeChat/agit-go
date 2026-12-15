@@ -143,7 +143,7 @@ main() {
     target="$(detect_target)"
     resolve_release
 
-    archive="${BIN_NAME}-${VERSION}-${target}.tar.gz"
+    archive="agit-go-${VERSION}-${target}.tar.gz"
     base_url="https://github.com/$REPO/releases/download/$TAG"
 
     tmpdir="$(mktemp -d)"

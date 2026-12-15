@@ -88,7 +88,7 @@ func TestUpgradeOfflineAndCheck(t *testing.T) {
 
 	// 2. `agit upgrade --check` with newer version available + matching platform archive.
 	target := platformTarget(runtime.GOOS, runtime.GOARCH)
-	expectedAssetName := fmt.Sprintf("agit-9.9.9-%s.tar.gz", target)
+	expectedAssetName := fmt.Sprintf("agit-go-9.9.9-%s.tar.gz", target)
 	expectedAssetURL := "https://github.com/CeChat/agit-go/releases/download/agit-v9.9.9/" + expectedAssetName
 	var seenUA string
 	newerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -293,9 +293,9 @@ func TestUpgradeVersionAndAssetHelpers(t *testing.T) {
 	}
 
 	assets := []githubReleaseAsset{
-		{Name: "agit-0.4.0-x86_64-unknown-linux-musl.tar.gz", BrowserDownloadURL: ""},
-		{Name: "agit-0.3.9-x86_64-unknown-linux-musl.tar.gz", BrowserDownloadURL: "https://example.invalid/fallback.tar.gz"},
-		{Name: "agit-0.4.0-aarch64-apple-darwin.tar.gz", BrowserDownloadURL: "https://example.invalid/darwin-arm64.tar.gz"},
+		{Name: "agit-go-0.4.0-x86_64-unknown-linux-musl.tar.gz", BrowserDownloadURL: ""},
+		{Name: "agit-go-0.3.9-x86_64-unknown-linux-musl.tar.gz", BrowserDownloadURL: "https://example.invalid/fallback.tar.gz"},
+		{Name: "agit-go-0.4.0-aarch64-apple-darwin.tar.gz", BrowserDownloadURL: "https://example.invalid/darwin-arm64.tar.gz"},
 	}
 	if got := findMatchingAssetURL(assets, "0.4.0", "darwin", "arm64"); got != "https://example.invalid/darwin-arm64.tar.gz" {
 		t.Fatalf("expected exact darwin/arm64 asset, got %q", got)

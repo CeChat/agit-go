@@ -235,7 +235,7 @@ flowchart LR
         SRC_REL["Resolve Immutable Commit, Version & Prerelease Flag"]
         MAT_REL["Build 5 Static Targets (-X internal/commands.Version)"]
         VERIFY_REL["Arch / Zero-GLIBC + 3-Distro Container Smoke"]
-        PKG["Package agit-<VERSION>-<target>.tar.gz + SHA256SUMS (5 entries)"]
+        PKG["Package agit-go-<VERSION>-<target>.tar.gz + SHA256SUMS (5 entries)"]
         PUB["GitHub Release + PATCH prerelease & make_latest"]
         TRIG_REL --> SRC_REL --> MAT_REL --> VERIFY_REL --> PKG --> PUB
     end

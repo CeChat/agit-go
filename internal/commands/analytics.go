@@ -766,7 +766,7 @@ func findMatchingAssetURL(assets []githubReleaseAsset, latestVersion, goos, goar
 	}
 	expected := ""
 	if latestVersion != "" {
-		expected = fmt.Sprintf("agit-%s-%s.tar.gz", latestVersion, target)
+		expected = fmt.Sprintf("agit-go-%s-%s.tar.gz", latestVersion, target)
 	}
 	suffix := "-" + target + ".tar.gz"
 	fallback := ""

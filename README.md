@@ -187,11 +187,11 @@ Tagged releases (`v*` or `agit-v*`) run `.github/workflows/release.yml`, compili
 
 | Target Triple | `GOOS` / `GOARCH` | Archive Artifact | Binary Inside Archive |
 | :--- | :--- | :--- | :--- |
-| `x86_64-unknown-linux-musl` | `linux/amd64` | `agit-<VERSION>-x86_64-unknown-linux-musl.tar.gz` | `agit` |
-| `aarch64-unknown-linux-musl` | `linux/arm64` | `agit-<VERSION>-aarch64-unknown-linux-musl.tar.gz` | `agit` |
-| `x86_64-apple-darwin` | `darwin/amd64` | `agit-<VERSION>-x86_64-apple-darwin.tar.gz` | `agit` |
-| `aarch64-apple-darwin` | `darwin/arm64` | `agit-<VERSION>-aarch64-apple-darwin.tar.gz` | `agit` |
-| `x86_64-pc-windows-msvc` | `windows/amd64` | `agit-<VERSION>-x86_64-pc-windows-msvc.tar.gz` | `agit.exe` |
+| `x86_64-unknown-linux-musl` | `linux/amd64` | `agit-go-<VERSION>-x86_64-unknown-linux-musl.tar.gz` | `agit` |
+| `aarch64-unknown-linux-musl` | `linux/arm64` | `agit-go-<VERSION>-aarch64-unknown-linux-musl.tar.gz` | `agit` |
+| `x86_64-apple-darwin` | `darwin/amd64` | `agit-go-<VERSION>-x86_64-apple-darwin.tar.gz` | `agit` |
+| `aarch64-apple-darwin` | `darwin/arm64` | `agit-go-<VERSION>-aarch64-apple-darwin.tar.gz` | `agit` |
+| `x86_64-pc-windows-msvc` | `windows/amd64` | `agit-go-<VERSION>-x86_64-pc-windows-msvc.tar.gz` | `agit.exe` |
 | Checksums | All 5 archives | `SHA256SUMS` | — |
 
 Every CI and Release run validates:
