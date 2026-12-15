@@ -1,18 +1,24 @@
 # agent.md — Quick Entry Point for AI Agents
 
-> Looking for the full handbook? Read **[`AGENTS.md`](AGENTS.md)** for complete layer invariants, exit codes, `--json` contract, MCP tools, `omp` adapter rules, and extension checklists.
+> Looking for the full handbook? Read **[`AGENTS.md`](AGENTS.md)** for complete P0 security invariants, layer rules, exit codes, `--json` contract, MCP tools, `omp` adapter rules, and extension checklists.
 
-## Quick Commands
+## Quick Commands (`Makefile` & Baseline: `90.9%+`, 34 Packages)
 
 ```bash
-# Verify compilation, static checks, and race-free tests
-go vet ./...
-go test -race -count=1 ./...
+# Run go vet + race-checked test suite across all 34 packages
+make test-race
 
-# Build the CLI binary
-go build -o agit ./cmd/agit
+# Measure white-box statement coverage (baseline: 90.9%+)
+make cover
 
-# Run a single package test (e.g. omp adapter)
+# Run fuzz targets
+make fuzz
+
+# Cross-compile static binaries for all 5 release targets
+make cross-build
+
+# Build local CLI binary or test a single package
+make build
 go test -race -v ./internal/adapter/omp/...
 ```
 
@@ -29,18 +35,21 @@ flowchart LR
     DOM --> INF["internal/infra (AGIT_HOME, Git, Locks)"]
 ```
 
-## Critical Guardrails
+## Critical Guardrails (P0 Security & Architecture)
 
+- **Storage Integrity (`storage.ReadSession`)**: Enforce 64-char lowercase hex validation on every event hash in `manifest.EventHashes` + re-hash verification, and verify `RawSHA256` against `session/raw.jsonl`.
+- **Vault Crypto (`privacy`)**: Always bind vault encryption/decryption with `vaultAAD` (`"agit-secret-vault-v1"`) via `DecryptEnvelopeWithAAD`, and enforce the PBKDF2 iteration floor (`minPBKDF2Iterations = 10_000`, default `210_000`).
+- **Adapter Safety (all 16 adapters)**: Protect `adapter.Register` / lookups with `sync.RWMutex`, sanitize `sessionID` against path traversal in `Install()`, and guard against `nil` `session` during cross-runtime `Install()`.
+- **Push Protection**: Never commit contiguous synthetic secret literals in `*_test.go` or docs; concatenate prefixes/bodies (e.g. `"ghp_" + "abc..."`) so GitHub Push Protection passes.
 - **Layering**: `cmd/agit` -> `internal/commands` -> `internal/domain` -> `internal/adapter` -> `internal/infra`. Zero stdout/stderr writes in `internal/domain/`.
-- **Tests & Push Protection**: Never place contiguous real-looking secret literals in `*_test.go`; concatenate prefixes/bodies (e.g. `"ghp_" + "abc..."`) so GitHub Push Protection passes.
 - **OMP (`oh-my-pi`)**: Preserve the exact 256-byte `title` slot (`TitleSlotBytes = 256`), `id`/`parentId` tree reconstruction, and `OMP_PROFILE` > `PI_CODING_AGENT_DIR` > `~/.omp/agent` precedence.
 - **Machine-Readable CLI**: Use `agit --json <cmd>` for structured `cli-output` v2 envelopes and semantic exit codes `0`..`8`.
 
 ## Documentation Index
 
-- **[`AGENTS.md`](AGENTS.md)** — Full agent engineering handbook & extension checklists
-- **[`README.md`](README.md)** — Project overview, 16-runtime capability matrix, quick start
-- **[`docs/architecture.md`](docs/architecture.md)** — Layered architecture, Git storage layout, hash chain, IR pipeline
+- **[`AGENTS.md`](AGENTS.md)** — Full agent engineering handbook, P0 invariants & extension checklists
+- **[`README.md`](README.md)** — Project overview, installer, 16-runtime capability matrix, release contract
+- **[`docs/architecture.md`](docs/architecture.md)** — Layered architecture, Git storage layout, hash chain, IR & CI/Release pipelines
 - **[`docs/omp-guide.md`](docs/omp-guide.md)** — First-class `omp` (`oh-my-pi`) integration, hooks, and RC supervision
-- **[`docs/commands.md`](docs/commands.md)** — Complete CLI command reference, exit codes, and JSON output examples
+- **[`docs/commands.md`](docs/commands.md)** — Complete CLI command reference (including `agit upgrade --check`), exit codes, and JSON output examples
 - **[`docs/privacy-and-rc.md`](docs/privacy-and-rc.md)** — Secret scanning, AES-256-GCM envelopes, and `agitd` RC daemon

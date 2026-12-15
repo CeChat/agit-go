@@ -1,12 +1,46 @@
 # agit-go
 
 [![CI](https://github.com/CeChat/agit-go/actions/workflows/ci.yml/badge.svg)](https://github.com/CeChat/agit-go/actions/workflows/ci.yml)
+[![Go Version](https://img.shields.io/badge/Go-1.24%2B-00ADD8?logo=go)](go.mod)
+[![White-box Coverage](https://img.shields.io/badge/coverage-90.9%25-brightgreen)](AGENTS.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Go Version](https://img.shields.io/badge/Go-1.27.5-00ADD8?logo=go)](go.mod)
 
 **Lossless Git-backed version control, cryptographic provenance, secret scanning, encrypted sharing, cross-runtime resume, MCP server, and Remote Control (`agit rc`) for AI coding agent sessions — with first-class `omp` (`oh-my-pi`) support.**
 
 A clean-room Go rewrite of [Einsia/agent-git](https://github.com/Einsia/agent-git) (`agit`) designed for single-binary distribution across Linux, macOS, and Windows (`CGO_ENABLED=0`).
+
+---
+
+## Installation
+
+### One-Line Installer (Linux & macOS)
+
+Downloads the matching static release archive, verifies its checksum against `SHA256SUMS`, and installs `agit` onto your `PATH`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/CeChat/agit-go/main/scripts/install.sh | sh
+```
+
+### Go Install
+
+```bash
+go install github.com/CeChat/agit-go/cmd/agit@latest
+```
+
+### Build from Source (`Makefile`)
+
+```bash
+git clone https://github.com/CeChat/agit-go.git
+cd agit-go
+make build
+```
+
+Verify your installation and check for newer releases anytime:
+
+```bash
+agit doctor
+agit upgrade --check
+```
 
 ---
 
@@ -91,7 +125,7 @@ Every runtime implements `adapter.Adapter` (`internal/adapter/types.go`) and reg
 ### 1. Build & Verify Environment
 
 ```bash
-go build -o agit ./cmd/agit
+make build
 
 # Check local $AGIT_HOME, Git binary, Ed25519 key, and 16 registered runtimes
 ./agit doctor
@@ -147,24 +181,47 @@ go build -o agit ./cmd/agit
 
 ---
 
+## Release Artifact Contract & Multi-Distro Verification
+
+Tagged releases (`v*` or `agit-v*`) run `.github/workflows/release.yml`, compiling stripped static binaries (`CGO_ENABLED=0`, `-trimpath -ldflags="-s -w -X github.com/CeChat/agit-go/internal/commands.Version=<VERSION>"`) across 5 targets and publishing 5 archives plus a verified `SHA256SUMS` manifest:
+
+| Target Triple | `GOOS` / `GOARCH` | Archive Artifact | Binary Inside Archive |
+| :--- | :--- | :--- | :--- |
+| `x86_64-unknown-linux-musl` | `linux/amd64` | `agit-<VERSION>-x86_64-unknown-linux-musl.tar.gz` | `agit` |
+| `aarch64-unknown-linux-musl` | `linux/arm64` | `agit-<VERSION>-aarch64-unknown-linux-musl.tar.gz` | `agit` |
+| `x86_64-apple-darwin` | `darwin/amd64` | `agit-<VERSION>-x86_64-apple-darwin.tar.gz` | `agit` |
+| `aarch64-apple-darwin` | `darwin/arm64` | `agit-<VERSION>-aarch64-apple-darwin.tar.gz` | `agit` |
+| `x86_64-pc-windows-msvc` | `windows/amd64` | `agit-<VERSION>-x86_64-pc-windows-msvc.tar.gz` | `agit.exe` |
+| Checksums | All 5 archives | `SHA256SUMS` | — |
+
+Every CI and Release run validates:
+- **Architecture & static linkage**: `file` confirms target arch/binary format, and `objdump -T` asserts zero `GLIBC_` dynamic symbol dependencies on Linux builds.
+- **Multi-distro container smoke tests**: Both `linux/amd64` and `linux/arm64` (via QEMU) static binaries are executed inside `alpine:3`, `debian:11`, and `ubuntu:24.04` containers (`agit --version` and `agit --json doctor`).
+
+---
+
 ## Documentation Guides
 
 | Guide | What You'll Find |
 | :--- | :--- |
-| **[`docs/architecture.md`](docs/architecture.md)** | Layered package architecture, content-addressed Git storage (`session/meta.json`, Ed25519 signing, `events/`), SHA-256 turn hash chain, and cross-runtime IR conversion pipeline. |
+| **[`docs/architecture.md`](docs/architecture.md)** | Layered package architecture, content-addressed Git storage (`session/meta.json`, Ed25519 signing, `events/`), SHA-256 turn hash chain, cross-runtime IR conversion pipeline, and CI/Release pipeline. |
 | **[`docs/omp-guide.md`](docs/omp-guide.md)** | Deep dive into `omp` (`oh-my-pi`): `OMP_PROFILE` resolution, 256-byte `title` slot + `id`/`parentId` tree reconstruction, `agit-hook.mjs` auto-save lifecycle, and `agit rc` supervision. |
-| **[`docs/commands.md`](docs/commands.md)** | Complete CLI command reference across all 7 command groups, global flags, semantic exit codes (`0`..`8`), and `--json` envelope examples. |
+| **[`docs/commands.md`](docs/commands.md)** | Complete CLI command reference across all 7 command groups (including `agit upgrade --check`), global flags, semantic exit codes (`0`..`8`), and `--json` envelope examples. |
 | **[`docs/privacy-and-rc.md`](docs/privacy-and-rc.md)** | Secret scanner + Shannon entropy + encrypted vault + redactor + fail-closed policy pipeline, WebCrypto AES-256-GCM envelope format, and `agitd` RC daemon + `PermissionMode` strictness ladder. |
-| **[`AGENTS.md`](AGENTS.md)** | Authoritative handbook for AI coding agents working on or with `agit-go` (invariants, MCP tools, CI matrix, extension checklists). |
+| **[`AGENTS.md`](AGENTS.md)** | Authoritative handbook for AI coding agents working on or with `agit-go` (P0 security invariants, `Makefile` targets, MCP tools, CI/Release matrix, extension checklists). |
 | **[`agent.md`](agent.md)** | Concise quick-start entry point for AI agents pointing into `AGENTS.md`. |
 
 ---
 
 ## Development & Testing
 
+Current baseline: **90.9% white-box test coverage** across **34 packages** under `-race`.
+
 ```bash
-go vet ./...
-go test -race -count=1 ./...
+make test-race    # go vet ./... && go test -race -count=1 ./...
+make cover        # Run white-box coverage profile across all 34 packages
+make fuzz         # Run fuzz targets
+make cross-build  # Cross-compile static binaries for all 5 release targets
 ```
 
 Licensed under the [MIT License](LICENSE).

@@ -1,10 +1,15 @@
 package commands
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,7 +28,11 @@ import (
 	"github.com/CeChat/agit-go/internal/ui"
 )
 
-const agitGoModulePath = "github.com/CeChat/agit-go"
+const (
+	agitGoModulePath     = "github.com/CeChat/agit-go"
+	defaultUpgradeAPIURL = "https://api.github.com/repos/CeChat/agit-go/releases/latest"
+	upgradeCheckTimeout  = 5 * time.Second
+)
 
 func addAnalyticsOpsCommands(root *cobra.Command, app *App) {
 	addMonthCommand(root, app)
@@ -641,6 +650,140 @@ func addRepairCommand(root *cobra.Command, app *App) {
 	root.AddCommand(repairCmd)
 }
 
+type githubReleaseAsset struct {
+	Name               string `json:"name"`
+	BrowserDownloadURL string `json:"browser_download_url"`
+}
+
+type githubLatestRelease struct {
+	TagName string               `json:"tag_name"`
+	HTMLURL string               `json:"html_url"`
+	Assets  []githubReleaseAsset `json:"assets"`
+}
+
+func fetchLatestRelease(ctx context.Context, apiURL string) (*githubLatestRelease, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, upgradeCheckTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, apiURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "agit-go/"+Version)
+
+	client := &http.Client{Timeout: upgradeCheckTimeout}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("GitHub Releases API returned HTTP %d", resp.StatusCode)
+	}
+
+	var rel githubLatestRelease
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&rel); err != nil {
+		return nil, fmt.Errorf("decode release response: %w", err)
+	}
+	return &rel, nil
+}
+
+func normalizeReleaseVersion(v string) string {
+	v = strings.TrimSpace(v)
+	v = strings.TrimPrefix(v, "agit-v")
+	v = strings.TrimPrefix(v, "v")
+	return strings.TrimSpace(v)
+}
+
+func parseSemverTriplet(v string) ([3]int, bool) {
+	v = normalizeReleaseVersion(v)
+	if v == "" {
+		return [3]int{}, false
+	}
+	if idx := strings.IndexAny(v, "-+"); idx >= 0 {
+		v = v[:idx]
+	}
+	parts := strings.Split(v, ".")
+	if len(parts) < 2 || len(parts) > 3 {
+		return [3]int{}, false
+	}
+	var nums [3]int
+	for i, p := range parts {
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 0 {
+			return [3]int{}, false
+		}
+		nums[i] = n
+	}
+	return nums, true
+}
+
+func isNewerVersion(current, latest string) bool {
+	curNorm := normalizeReleaseVersion(current)
+	latNorm := normalizeReleaseVersion(latest)
+	if latNorm == "" || curNorm == latNorm {
+		return false
+	}
+	curTriplet, curOK := parseSemverTriplet(curNorm)
+	latTriplet, latOK := parseSemverTriplet(latNorm)
+	if curOK && latOK {
+		for i := 0; i < 3; i++ {
+			if latTriplet[i] != curTriplet[i] {
+				return latTriplet[i] > curTriplet[i]
+			}
+		}
+		return false
+	}
+	return latNorm != curNorm
+}
+
+func platformTarget(goos, goarch string) string {
+	switch goos + "/" + goarch {
+	case "linux/amd64":
+		return "x86_64-unknown-linux-musl"
+	case "linux/arm64":
+		return "aarch64-unknown-linux-musl"
+	case "darwin/amd64":
+		return "x86_64-apple-darwin"
+	case "darwin/arm64":
+		return "aarch64-apple-darwin"
+	case "windows/amd64":
+		return "x86_64-pc-windows-msvc"
+	default:
+		return ""
+	}
+}
+
+func findMatchingAssetURL(assets []githubReleaseAsset, latestVersion, goos, goarch string) string {
+	target := platformTarget(goos, goarch)
+	if target == "" {
+		return ""
+	}
+	expected := ""
+	if latestVersion != "" {
+		expected = fmt.Sprintf("agit-%s-%s.tar.gz", latestVersion, target)
+	}
+	suffix := "-" + target + ".tar.gz"
+	fallback := ""
+	for _, a := range assets {
+		if a.BrowserDownloadURL == "" {
+			continue
+		}
+		if expected != "" && a.Name == expected {
+			return a.BrowserDownloadURL
+		}
+		if fallback == "" && strings.HasPrefix(a.Name, "agit-") && strings.HasSuffix(a.Name, suffix) {
+			fallback = a.BrowserDownloadURL
+		}
+	}
+	return fallback
+}
+
 func addUpgradeCommand(root *cobra.Command, app *App) {
 	var upgradeCheck bool
 	upgradeCmd := &cobra.Command{
@@ -649,28 +792,85 @@ func addUpgradeCommand(root *cobra.Command, app *App) {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			installCmd := fmt.Sprintf("go install %s/cmd/agit@latest", agitGoModulePath)
 			repoURL := "https://" + agitGoModulePath
-			status := "instructions"
-			if upgradeCheck {
-				status = "check_ready"
-			}
-			return app.EmitResult("upgrade", map[string]any{
+
+			payload := map[string]any{
 				"current_version": Version,
 				"module":          agitGoModulePath,
 				"repository":      repoURL,
 				"check":           upgradeCheck,
-				"status":          status,
+				"status":          "instructions",
 				"install_command": installCmd,
-			}, func() error {
+			}
+
+			var (
+				latestVersion   string
+				releaseURL      string
+				assetURL        string
+				updateAvailable bool
+				checkErr        error
+			)
+
+			if upgradeCheck {
+				apiURL := strings.TrimSpace(os.Getenv("AGIT_UPGRADE_API_URL"))
+				if apiURL == "" {
+					apiURL = defaultUpgradeAPIURL
+				}
+				rel, err := fetchLatestRelease(cmd.Context(), apiURL)
+				if err != nil {
+					checkErr = err
+					payload["status"] = "check_failed"
+					payload["update_available"] = false
+					payload["check_error"] = err.Error()
+				} else {
+					latestVersion = normalizeReleaseVersion(rel.TagName)
+					releaseURL = strings.TrimSpace(rel.HTMLURL)
+					updateAvailable = isNewerVersion(Version, latestVersion)
+					assetURL = findMatchingAssetURL(rel.Assets, latestVersion, runtime.GOOS, runtime.GOARCH)
+
+					payload["tag_name"] = rel.TagName
+					payload["latest_version"] = latestVersion
+					payload["update_available"] = updateAvailable
+					if releaseURL != "" {
+						payload["release_url"] = releaseURL
+					}
+					if assetURL != "" {
+						payload["asset_url"] = assetURL
+					}
+					if updateAvailable {
+						payload["status"] = "update_available"
+					} else {
+						payload["status"] = "up_to_date"
+					}
+				}
+			}
+
+			return app.EmitResult("upgrade", payload, func() error {
 				fmt.Fprintf(app.Out, "agit-go version: %s\n", Version)
 				if upgradeCheck {
 					fmt.Fprintf(app.Out, "Source repository: %s\n", repoURL)
-					fmt.Fprintf(app.Out, "Check status: local build %s; run the command below to fetch the latest release.\n", Version)
+					if checkErr != nil {
+						fmt.Fprintf(app.Out, "Check status: unable to check latest release (%v)\n", checkErr)
+					} else {
+						if releaseURL != "" {
+							fmt.Fprintf(app.Out, "Latest release: %s (%s)\n", latestVersion, releaseURL)
+						} else {
+							fmt.Fprintf(app.Out, "Latest release: %s\n", latestVersion)
+						}
+						if updateAvailable {
+							fmt.Fprintf(app.Out, "Check status: update available (%s -> %s)\n", Version, latestVersion)
+						} else {
+							fmt.Fprintf(app.Out, "Check status: already up to date (%s)\n", Version)
+						}
+						if assetURL != "" {
+							fmt.Fprintf(app.Out, "Platform archive: %s\n", assetURL)
+						}
+					}
 				}
 				fmt.Fprintf(app.Out, "Upgrade with:\n  %s\n", installCmd)
 				return nil
 			})
 		},
 	}
-	upgradeCmd.Flags().BoolVar(&upgradeCheck, "check", false, "check current version and upgrade source status")
+	upgradeCmd.Flags().BoolVar(&upgradeCheck, "check", false, "check GitHub Releases for a newer agit-go version")
 	root.AddCommand(upgradeCmd)
 }

@@ -1,6 +1,6 @@
 # Architecture Guide
 
-This document details the internal architecture of `github.com/CeChat/agit-go`: its strict layered package design, content-addressed Git storage layout, deterministic SHA-256 turn hash chain, and cross-runtime Intermediate Representation (IR) pipeline.
+This document details the internal architecture of `github.com/CeChat/agit-go`: its strict layered package design, content-addressed Git storage layout, deterministic SHA-256 turn hash chain, cross-runtime Intermediate Representation (IR) pipeline, and CI/Release build and verification pipeline.
 
 ---
 
@@ -86,7 +86,7 @@ flowchart TB
   - `$AGIT_HOME/credentials.json` — Hub access tokens (`0600`)
   - `$AGIT_HOME/keys/signing.key` — machine Ed25519 private seed (`0600`)
   - `$AGIT_HOME/keys/vault.key` — local AES-256 vault device key (`0600`)
-  - `$AGIT_HOME/secret-vault.json` — encrypted low-entropy secret dictionary
+  - `$AGIT_HOME/secret-vault.json` — encrypted low-entropy secret dictionary (authenticated with `vaultAAD` and PBKDF2-HMAC-SHA256)
   - `$AGIT_HOME/store/` — adopted session links (`store.Link`)
   - `$AGIT_HOME/repos/<owner>/<repo>/` — Git repositories storing versioned sessions
   - `$AGIT_HOME/rc/daemon.json` — active `agitd` PID and bind address
@@ -115,11 +115,11 @@ flowchart TD
     KEY["$AGIT_HOME/keys/signing.key (Ed25519 Seed, 0600)"] -. "meta.Sign() / meta.Verify()" .-> META
 ```
 
-### Cryptographic Provenance (`internal/domain/meta/meta.go`)
+### Cryptographic Provenance & Fail-Closed Read Verification (`internal/domain/meta`, `internal/domain/storage`)
 
 1. On first commit (or `agit doctor`), `meta.LoadOrGenerateKey()` creates a per-machine Ed25519 key pair and saves the hex-encoded 32-byte seed to `$AGIT_HOME/keys/signing.key` with `0600` permissions.
 2. `meta.Sign()` sets `PublicKey` (standard base64 of the 32-byte Ed25519 public key), clears `Signature`, marshals `SessionMeta` to deterministic JSON, signs the bytes, and writes `Signature` (standard base64 of the 64-byte signature).
-3. On read (`storage.ReadSession`), every event file in `session/events/<hash>.json` is re-hashed via `transcript.HashEvent(ev)` and verified against its expected filename hash in `manifest.json` — detecting any silent corruption or tampering.
+3. On read (`storage.ReadSession`), every hash in `manifest.EventHashes` is validated as an exact **64-character lowercase hex** digest (blocking path traversal), every event file in `session/events/<hash>.json` is re-hashed via `transcript.HashEvent(ev)` against its expected filename hash, and `session/raw.jsonl` is verified against `manifest.RawSHA256` — detecting any silent corruption or tampering.
 
 ---
 
@@ -211,3 +211,35 @@ flowchart TD
 | `compact_filtered` | Filtered compaction marker | Yes |
 | `turn_end` | Turn boundary bookkeeping marker | Skipped |
 | `other` | Runtime-specific metadata (e.g. thinking blocks, labels, `session_init`) | Skipped |
+
+---
+
+## 5. CI & Release Pipeline
+
+`.github/workflows/ci.yml` and `.github/workflows/release.yml` enforce race-free tests, CLI/MCP contract smoke tests, zero-`GLIBC_` static cross-compilation across 5 targets, multi-distro Linux container verification, and checksummed GitHub Releases consumed by `scripts/install.sh` and `agit upgrade --check`.
+
+```mermaid
+flowchart LR
+    subgraph CI["CI Workflow (.github/workflows/ci.yml)"]
+        TRIG_CI["Push / PR to main"]
+        TEST["Test Job: go vet + go test -race (34 pkgs, 90.9%+) + CLI & 8-tool MCP smoke"]
+        MAT_CI["Build Matrix (5 Targets, CGO_ENABLED=0)"]
+        LINK_CI["Verify Arch & Zero-GLIBC (file + objdump -T)"]
+        DISTRO_CI["Linux Container Smoke (alpine:3, debian:11, ubuntu:24.04 + QEMU arm64)"]
+        TRIG_CI --> TEST
+        TRIG_CI --> MAT_CI --> LINK_CI --> DISTRO_CI
+    end
+
+    subgraph REL["Release Workflow (.github/workflows/release.yml)"]
+        TRIG_REL["Tag v* / agit-v* (or workflow_dispatch)"]
+        SRC_REL["Resolve Immutable Commit, Version & Prerelease Flag"]
+        MAT_REL["Build 5 Static Targets (-X internal/commands.Version)"]
+        VERIFY_REL["Arch / Zero-GLIBC + 3-Distro Container Smoke"]
+        PKG["Package agit-<VERSION>-<target>.tar.gz + SHA256SUMS (5 entries)"]
+        PUB["GitHub Release + PATCH prerelease & make_latest"]
+        TRIG_REL --> SRC_REL --> MAT_REL --> VERIFY_REL --> PKG --> PUB
+    end
+
+    PUB --> INST["scripts/install.sh (SHA256SUMS verified)"]
+    PUB --> UPG["agit upgrade --check (GitHub Releases API)"]
+```

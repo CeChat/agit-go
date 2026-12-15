@@ -136,13 +136,27 @@ Running bare `agit` with no subcommand opens the interactive session picker (or 
 | `agit setup` | `--runtime <rt>` | Install `SKILL.md` for all setup-capable runtimes (or one specific runtime). For `omp`, also installs `extensions/agit-hook.mjs`. |
 | `agit doctor` | — | Check `$AGIT_HOME`, Git binary, Ed25519 signing key, adopted links, 16 registered runtimes, and RC daemon/capabilities. |
 | `agit repair [owner/repo]` | — | Verify and repair local repository/store link integrity. |
-| `agit upgrade` | — | Check for or apply `agit` upgrades. |
+| `agit upgrade` | `--check` | Show current `agit-go` version and upgrade instructions (`scripts/install.sh` / `go install`). With `--check`, queries the GitHub Releases API for the latest release tag and compares it against the running version; override the API URL via `AGIT_UPGRADE_API_URL` (useful for mirrors, proxies, or offline tests). |
 | `agit hooks stop` *(hidden)* | `--runtime <rt>`, `--session <id>`, `--path <file>` | Internal turn-completion hook receiver called by runtime extensions (exits `0` silently for unadopted sessions). |
 | `agit mcp` | — | Run the stdio JSON-RPC 2.0 MCP server (`2025-03-26`) exposing all 8 `agit_*` tools. |
 | `agit rc start` | `--addr <host:port>` (default `127.0.0.1:0`) | Start the local `agitd` HTTP/WebSocket Remote Control daemon and write `$AGIT_HOME/rc/daemon.json`. |
 | `agit rc stop` | — | Gracefully stop the running `agitd` daemon. |
 | `agit rc status` | — | Show whether `agitd` is running, its PID/address, and live RC harness capabilities (`Available`, `Resume`, `Steer`). |
 | `agit rc capabilities` | — | Print detailed RC runtime capabilities for all supervised harnesses. |
+
+### Checking for Updates (`agit upgrade --check`)
+
+`agit upgrade --check` queries the GitHub Releases API (`https://api.github.com/repos/CeChat/agit-go/releases/latest` by default) to report whether a newer static release is available, alongside the one-line installer (`curl -fsSL https://raw.githubusercontent.com/CeChat/agit-go/main/scripts/install.sh | sh`) and `go install` commands.
+
+- **`AGIT_UPGRADE_API_URL`**: Set this environment variable to point `agit upgrade --check` at a custom GitHub Releases API endpoint, internal mirror, or local test server.
+
+```bash
+# Check latest release on GitHub
+agit upgrade --check
+
+# Machine-readable JSON check against a custom endpoint
+AGIT_UPGRADE_API_URL=http://127.0.0.1:8080/releases/latest agit upgrade --check --json
+```
 
 ---
 
