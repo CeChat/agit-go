@@ -13,6 +13,29 @@ import (
 	"github.com/CeChat/agit-go/internal/infra"
 )
 
+type loginResultDTO struct {
+	Hub              string     `json:"hub"`
+	Username         string     `json:"username,omitempty"`
+	Email            string     `json:"email,omitempty"`
+	ExpiresAt        *time.Time `json:"expires_at,omitempty"`
+	RefreshExpiresAt *time.Time `json:"refresh_expires_at,omitempty"`
+	UpdatedAt        time.Time  `json:"updated_at"`
+}
+
+func toLoginResultDTO(cred *infra.Credential) loginResultDTO {
+	if cred == nil {
+		return loginResultDTO{}
+	}
+	return loginResultDTO{
+		Hub:              cred.Hub,
+		Username:         cred.Username,
+		Email:            cred.Email,
+		ExpiresAt:        cred.ExpiresAt,
+		RefreshExpiresAt: cred.RefreshExpiresAt,
+		UpdatedAt:        cred.UpdatedAt,
+	}
+}
+
 func addAuthCommands(root *cobra.Command, app *App) {
 	// login
 	var loginHub, loginToken, loginUser string
@@ -34,7 +57,7 @@ func addAuthCommands(root *cobra.Command, app *App) {
 				if err := infra.SaveCredential(cred); err != nil {
 					return err
 				}
-				return app.EmitResult("login", cred, func() error {
+				return app.EmitResult("login", toLoginResultDTO(cred), func() error {
 					fmt.Fprintf(app.Out, "Signed in to %s\n", hubURL)
 					return nil
 				})
@@ -83,7 +106,7 @@ func addAuthCommands(root *cobra.Command, app *App) {
 			if err := infra.SaveCredential(cred); err != nil {
 				return err
 			}
-			return app.EmitResult("login", cred, func() error {
+			return app.EmitResult("login", toLoginResultDTO(cred), func() error {
 				fmt.Fprintf(app.Out, "Signed in to %s as %s\n", hubURL, cred.Username)
 				return nil
 			})

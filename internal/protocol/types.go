@@ -29,18 +29,29 @@ const (
 	PermissionBypass      PermissionMode = "bypass"
 )
 
+// Valid reports whether m is a recognized permission mode.
+func (m PermissionMode) Valid() bool {
+	switch m {
+	case PermissionDefault, PermissionAcceptEdits, PermissionAuto, PermissionPlan, PermissionBypass:
+		return true
+	default:
+		return false
+	}
+}
+
 // IsDangerous reports whether this permission mode disables all checks.
 func (m PermissionMode) IsDangerous() bool {
 	return m == PermissionBypass
 }
 
 // LoosensGuard reports whether switching into this mode requires owner privilege.
+// Unrecognized modes fail closed (return true).
 func (m PermissionMode) LoosensGuard() bool {
 	switch m {
-	case PermissionAcceptEdits, PermissionAuto, PermissionBypass:
-		return true
-	default:
+	case PermissionPlan, PermissionDefault:
 		return false
+	default:
+		return true
 	}
 }
 

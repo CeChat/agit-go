@@ -1,6 +1,7 @@
 package opencode
 
 import (
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
@@ -264,5 +265,58 @@ func TestOpenCodeInstallSafetyAndDiscoverLocate(t *testing.T) {
 	}
 	if firstNonEmpty("", "   ") != "" {
 		t.Fatalf("firstNonEmpty empty failed")
+	}
+}
+
+func TestOpenCodeRenderToolArgsObjectAndCompactSummaryAndPerms(t *testing.T) {
+	xdgData := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", xdgData)
+	a := New()
+
+	raw, err := a.Render(&adapter.Session{
+		ID:  "oc-fidelity-1",
+		Cwd: "/work",
+		Events: []adapter.Event{
+			{Kind: adapter.EventToolUse, Tool: "edit", Text: `{"filePath":"app.go"}`},
+			{Kind: adapter.EventCompactSummary, Text: "Compacted summary"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("Unmarshal rendered: %v", err)
+	}
+	msgs, _ := doc["messages"].([]any)
+	if len(msgs) != 2 {
+		t.Fatalf("expected 2 messages, got %d", len(msgs))
+	}
+	m0, _ := msgs[0].(map[string]any)
+	parts, _ := m0["parts"].([]any)
+	p0, _ := parts[0].(map[string]any)
+	inpObj, ok := p0["input"].(map[string]any)
+	if !ok || inpObj["filePath"] != "app.go" {
+		t.Fatalf("expected input to be JSON object (not double-encoded string), got %T %#v", p0["input"], p0["input"])
+	}
+
+	parsed, err := a.Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse rendered: %v", err)
+	}
+	if len(parsed.Events) != 2 || parsed.Events[1].Kind != adapter.EventCompactSummary || parsed.Events[1].Text != "Compacted summary" {
+		t.Fatalf("compact summary roundtrip failed: %+v", parsed.Events)
+	}
+
+	inst, err := a.Install(parsed, nil, "other", "/work")
+	if err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	if st, err := os.Stat(filepath.Dir(inst.Path)); err != nil || st.Mode().Perm() != 0o700 {
+		t.Fatalf("dir perm = %v (err=%v), want 0700", st.Mode().Perm(), err)
+	}
+	if st, err := os.Stat(inst.Path); err != nil || st.Mode().Perm() != 0o600 {
+		t.Fatalf("file perm = %v (err=%v), want 0600", st.Mode().Perm(), err)
 	}
 }

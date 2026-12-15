@@ -209,6 +209,12 @@ func TestHubRCEdge_HubCollabErrorsAndEdges(t *testing.T) {
 	_, _, err = runExtendedCLI(t, "", "org", "repos", "cechat", "--remote")
 	assertHubEdgeExitCode(t, err, exitcode.Network)
 
+	// org repos: reject path traversal segments
+	for _, badOrg := range []string{"..", ".", "../etc", "a/b", "-org"} {
+		_, _, err = runExtendedCLI(t, "", "org", "repos", "--", badOrg)
+		assertHubEdgeExitCode(t, err, exitcode.Usage)
+	}
+
 	// org repos: empty local org
 	out, _, err = runExtendedCLI(t, "", "org", "repos", "no-such-org")
 	if err != nil {

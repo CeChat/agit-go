@@ -338,6 +338,8 @@ func (a *Adapter) Parse(raw []byte) (*adapter.Session, error) {
 		if nd.id != "" {
 			byID[nd.id] = nd
 			lastID = nd.id
+			// A tree node appended after a leaf pointer supersedes it.
+			explicitLeafID = ""
 		}
 	}
 	if err := sc.Err(); err != nil {
@@ -350,6 +352,9 @@ func (a *Adapter) Parse(raw []byte) (*adapter.Session, error) {
 		leafID = lastID
 	}
 	if leafID != "" {
+		if _, ok := byID[leafID]; !ok && lastID != "" {
+			leafID = lastID
+		}
 		if _, ok := byID[leafID]; ok {
 			var path []node
 			seen := make(map[string]bool)
@@ -506,7 +511,7 @@ func (a *Adapter) Render(session *adapter.Session) ([]byte, error) {
 		return nil, err
 	}
 
-	var prevID, lastCallID string
+	var prevID string
 	type pendingCall struct {
 		id   string
 		tool string
@@ -524,7 +529,7 @@ func (a *Adapter) Render(session *adapter.Session) ([]byte, error) {
 			pendingCalls = pendingCalls[1:]
 			return id
 		}
-		return lastCallID
+		return ""
 	}
 	nodeIdx := 0
 	if session.Title != "" {
@@ -550,6 +555,9 @@ func (a *Adapter) Render(session *adapter.Session) ([]byte, error) {
 		var rec map[string]any
 		switch ev.Kind {
 		case adapter.EventUserPrompt, adapter.EventUserInterjection:
+			if ev.Kind == adapter.EventUserPrompt {
+				pendingCalls = nil
+			}
 			nodeIdx++
 			id := fmt.Sprintf("n%06d", nodeIdx)
 			rec = map[string]any{
@@ -587,7 +595,6 @@ func (a *Adapter) Render(session *adapter.Session) ([]byte, error) {
 			nodeIdx++
 			id := fmt.Sprintf("n%06d", nodeIdx)
 			callID := fmt.Sprintf("call_%06d", nodeIdx)
-			lastCallID = callID
 			toolName := ev.Tool
 			if toolName == "" {
 				toolName = "unknown"
@@ -611,7 +618,7 @@ func (a *Adapter) Render(session *adapter.Session) ([]byte, error) {
 					"role": "assistant",
 					"content": []map[string]any{{
 						"type":      "toolCall",
-						"id":        lastCallID,
+						"id":        callID,
 						"name":      toolName,
 						"arguments": args,
 					}},
@@ -651,6 +658,8 @@ func (a *Adapter) Render(session *adapter.Session) ([]byte, error) {
 				"summary":   ev.Text,
 			}
 			prevID = id
+		case adapter.EventTurnEnd:
+			pendingCalls = nil
 		}
 		if rec != nil {
 			if err := writeLine(rec); err != nil {
@@ -682,7 +691,7 @@ func (a *Adapter) Install(session *adapter.Session, raw []byte, sourceRuntime st
 		return nil, err
 	}
 	dir := filepath.Join(root, "--"+CwdSlug(targetCwd)+"--")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
 
@@ -718,7 +727,7 @@ func (a *Adapter) Install(session *adapter.Session, raw []byte, sourceRuntime st
 
 	ts := time.Now().UTC().Format("2006-01-02T15-04-05-000Z")
 	outPath := filepath.Join(dir, fmt.Sprintf("%s_%s.jsonl", ts, sanitizeFilenameID(id)))
-	if err := os.WriteFile(outPath, data, 0o644); err != nil {
+	if err := os.WriteFile(outPath, data, 0o600); err != nil {
 		return nil, err
 	}
 	return &adapter.Installed{
@@ -899,5 +908,5 @@ func isUnderOMPHome(path string) bool {
 	if err != nil {
 		return false
 	}
-	return rel == "." || (!strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel))
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel))
 }

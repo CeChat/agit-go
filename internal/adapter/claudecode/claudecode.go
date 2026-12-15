@@ -236,6 +236,8 @@ func (a *Adapter) Parse(raw []byte) (*adapter.Session, error) {
 		Events:  []adapter.Event{},
 	}
 
+	toolNames := make(map[string]string)
+
 	sc := bufio.NewScanner(bytes.NewReader(raw))
 	sc.Buffer(make([]byte, 64*1024), 16*1024*1024)
 	lineNum := 0
@@ -293,9 +295,14 @@ func (a *Adapter) Parse(raw []byte) (*adapter.Session, error) {
 							})
 						}
 					case "tool_result":
+						callID := strVal(b["tool_use_id"])
+						toolName := toolNames[callID]
+						if toolName == "" {
+							toolName = callID
+						}
 						sess.Events = append(sess.Events, adapter.Event{
 							Kind:      adapter.EventToolResult,
-							Tool:      strVal(b["tool_use_id"]),
+							Tool:      toolName,
 							Text:      extractText(b["content"]),
 							Timestamp: ts,
 							Line:      linePtr,
@@ -340,6 +347,9 @@ func (a *Adapter) Parse(raw []byte) (*adapter.Session, error) {
 						}
 					case "tool_use":
 						name := firstNonEmpty(strVal(b["name"]), "unknown")
+						if callID := strVal(b["id"]); callID != "" {
+							toolNames[callID] = name
+						}
 						inputBytes, _ := json.Marshal(b["input"])
 						kind := adapter.EventToolUse
 						if isEditTool(name) {
@@ -431,7 +441,27 @@ func (a *Adapter) Render(session *adapter.Session) ([]byte, error) {
 		}
 	}
 
-	var prevUUID, lastToolID string
+	var prevUUID string
+	type pendingCall struct {
+		id   string
+		tool string
+	}
+	var pendingCalls []pendingCall
+	popToolID := func(toolName string) string {
+		for idx, pc := range pendingCalls {
+			if toolName == "" || pc.tool == toolName {
+				pendingCalls = append(pendingCalls[:idx], pendingCalls[idx+1:]...)
+				return pc.id
+			}
+		}
+		if len(pendingCalls) > 0 {
+			id := pendingCalls[0].id
+			pendingCalls = pendingCalls[1:]
+			return id
+		}
+		return ""
+	}
+
 	for i, ev := range session.Events {
 		ts := ev.Timestamp
 		if ts == "" {
@@ -441,6 +471,9 @@ func (a *Adapter) Render(session *adapter.Session) ([]byte, error) {
 		var rec map[string]any
 		switch ev.Kind {
 		case adapter.EventUserPrompt, adapter.EventUserInterjection:
+			if ev.Kind == adapter.EventUserPrompt {
+				pendingCalls = nil
+			}
 			rec = map[string]any{
 				"type":       "user",
 				"uuid":       id,
@@ -473,7 +506,9 @@ func (a *Adapter) Render(session *adapter.Session) ([]byte, error) {
 			}
 			prevUUID = id
 		case adapter.EventToolUse, adapter.EventFileEdit:
-			lastToolID = fmt.Sprintf("toolu_%06d", i+1)
+			toolID := fmt.Sprintf("toolu_%06d", i+1)
+			toolName := firstNonEmpty(ev.Tool, "unknown")
+			pendingCalls = append(pendingCalls, pendingCall{id: toolID, tool: toolName})
 			var input any = map[string]any{}
 			if ev.Text != "" {
 				var m map[string]any
@@ -494,15 +529,15 @@ func (a *Adapter) Render(session *adapter.Session) ([]byte, error) {
 					"role": "assistant",
 					"content": []map[string]any{{
 						"type":  "tool_use",
-						"id":    lastToolID,
-						"name":  firstNonEmpty(ev.Tool, "unknown"),
+						"id":    toolID,
+						"name":  toolName,
 						"input": input,
 					}},
 				},
 			}
 			prevUUID = id
 		case adapter.EventToolResult:
-			tid := lastToolID
+			tid := popToolID(ev.Tool)
 			if tid == "" {
 				tid = fmt.Sprintf("toolu_%06d", i+1)
 			}
@@ -531,6 +566,8 @@ func (a *Adapter) Render(session *adapter.Session) ([]byte, error) {
 				"sessionId": sessID,
 				"timestamp": ts,
 			}
+		case adapter.EventTurnEnd:
+			pendingCalls = nil
 		}
 		if rec != nil {
 			if err := writeLine(rec); err != nil {
@@ -562,7 +599,7 @@ func (a *Adapter) Install(session *adapter.Session, raw []byte, sourceRuntime st
 		return nil, err
 	}
 	dir := filepath.Join(root, EncodeCwd(targetCwd))
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
 
@@ -597,7 +634,7 @@ func (a *Adapter) Install(session *adapter.Session, raw []byte, sourceRuntime st
 	}
 
 	outPath := filepath.Join(dir, sanitizeFilenameID(id)+".jsonl")
-	if err := os.WriteFile(outPath, data, 0o644); err != nil {
+	if err := os.WriteFile(outPath, data, 0o600); err != nil {
 		return nil, err
 	}
 	return &adapter.Installed{

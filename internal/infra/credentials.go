@@ -10,12 +10,14 @@ import (
 	"time"
 )
 
+const credentialsLockTimeout = 10 * time.Second
+
 // Credential stores authentication state for a Hub endpoint.
 type Credential struct {
-	Hub          string     `json:"hub"`
-	AccessToken  string     `json:"access_token"`
-	RefreshToken string     `json:"refresh_token,omitempty"`
-	Username     string     `json:"username,omitempty"`
+	Hub              string     `json:"hub"`
+	AccessToken      string     `json:"access_token"`
+	RefreshToken     string     `json:"refresh_token,omitempty"`
+	Username         string     `json:"username,omitempty"`
 	Email            string     `json:"email,omitempty"`
 	ExpiresAt        *time.Time `json:"expires_at,omitempty"`
 	RefreshExpiresAt *time.Time `json:"refresh_expires_at,omitempty"`
@@ -53,6 +55,15 @@ func CredentialsPath() (string, error) {
 	return filepath.Join(h, "credentials.json"), nil
 }
 
+// CredentialsLockPath returns $AGIT_HOME/credentials.lock.
+func CredentialsLockPath() (string, error) {
+	h, err := AgitHome()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(h, "credentials.lock"), nil
+}
+
 // CanonicalHub normalizes a hub URL for credential lookup.
 func CanonicalHub(hub string) string {
 	return strings.TrimRight(strings.ToLower(strings.TrimSpace(hub)), "/")
@@ -81,8 +92,9 @@ func LoadCredentials() (*CredentialStore, error) {
 	return &store, nil
 }
 
-// SaveCredential stores or updates credentials for a hub.
-func SaveCredential(cred *Credential) error {
+// SaveCredentialUnlocked persists credentials for a hub assuming the caller
+// already holds the file lock at CredentialsLockPath().
+func SaveCredentialUnlocked(cred *Credential) error {
 	if cred == nil || strings.TrimSpace(cred.Hub) == "" {
 		return errors.New("credential hub is required")
 	}
@@ -109,6 +121,23 @@ func SaveCredential(cred *Credential) error {
 	return WriteStateFile(p, data)
 }
 
+// SaveCredential stores or updates credentials for a hub under credentials.lock.
+func SaveCredential(cred *Credential) error {
+	if cred == nil || strings.TrimSpace(cred.Hub) == "" {
+		return errors.New("credential hub is required")
+	}
+	lockPath, err := CredentialsLockPath()
+	if err != nil {
+		return err
+	}
+	lock, err := AcquireFileLock(lockPath, credentialsLockTimeout)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = lock.Release() }()
+	return SaveCredentialUnlocked(cred)
+}
+
 // GetCredential retrieves credentials for the specified hub, checking AGIT_TOKEN first.
 func GetCredential(hub string) (*Credential, error) {
 	key := CanonicalHub(hub)
@@ -131,8 +160,18 @@ func GetCredential(hub string) (*Credential, error) {
 	return cred, nil
 }
 
-// DeleteCredential removes stored credentials for a hub.
+// DeleteCredential removes stored credentials for a hub under credentials.lock.
 func DeleteCredential(hub string) error {
+	lockPath, err := CredentialsLockPath()
+	if err != nil {
+		return err
+	}
+	lock, err := AcquireFileLock(lockPath, credentialsLockTimeout)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = lock.Release() }()
+
 	store, err := LoadCredentials()
 	if err != nil {
 		return err

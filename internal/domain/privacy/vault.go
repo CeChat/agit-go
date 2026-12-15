@@ -22,15 +22,16 @@ import (
 )
 
 const (
-	vaultFileName     = "secret-vault.json"
-	vaultKeyFileName  = "vault.key"
-	vaultFormatVer    = 1
-	vaultAAD          = "agit-secret-vault-v1"
+	vaultFileName       = "secret-vault.json"
+	vaultKeyFileName    = "vault.key"
+	vaultFormatVer      = 1
+	vaultAAD            = "agit-secret-vault-v1"
 	pbkdf2Iterations    = 210_000
 	minPBKDF2Iterations = 10_000
-	pbkdf2SaltSize    = 16
-	kdfDeviceKey      = "device-key"
-	kdfPBKDF2SHA256   = "pbkdf2-sha256"
+	maxPBKDF2Iterations = 5_000_000
+	pbkdf2SaltSize      = 16
+	kdfDeviceKey        = "device-key"
+	kdfPBKDF2SHA256     = "pbkdf2-sha256"
 )
 
 // VaultEntry represents a single user-registered secret stored in the encrypted vault.
@@ -151,6 +152,9 @@ func OpenVaultWithPassphrase(vaultPath, passphrase string) (*Vault, error) {
 	if iters < minPBKDF2Iterations {
 		return nil, fmt.Errorf("privacy: PBKDF2 iterations %d below minimum %d", iters, minPBKDF2Iterations)
 	}
+	if iters > maxPBKDF2Iterations {
+		return nil, fmt.Errorf("privacy: PBKDF2 iterations %d exceeds maximum %d", iters, maxPBKDF2Iterations)
+	}
 	key, err := pbkdf2.Key(sha256.New, passphrase, salt, iters, KeySize)
 	if err != nil {
 		return nil, fmt.Errorf("privacy: key derivation failed: %w", err)
@@ -186,18 +190,8 @@ func (v *Vault) Add(label, value string) (VaultEntry, error) {
 	id := entryID(label, value)
 	now := time.Now().UTC()
 
-	updated := false
-	for i := range v.entries {
-		if v.entries[i].Label == label || v.entries[i].Value == value {
-			v.entries[i].ID = id
-			v.entries[i].Label = label
-			v.entries[i].Value = value
-			v.entries[i].Masked = secrets.MaskSecret(value)
-			v.entries[i].CreatedAt = now
-			updated = true
-			break
-		}
-	}
+	next := make([]VaultEntry, len(v.entries))
+	copy(next, v.entries)
 
 	entry := VaultEntry{
 		ID:        id,
@@ -206,13 +200,23 @@ func (v *Vault) Add(label, value string) (VaultEntry, error) {
 		Masked:    secrets.MaskSecret(value),
 		CreatedAt: now,
 	}
+
+	updated := false
+	for i := range next {
+		if next[i].Label == label || next[i].Value == value {
+			next[i] = entry
+			updated = true
+			break
+		}
+	}
 	if !updated {
-		v.entries = append(v.entries, entry)
+		next = append(next, entry)
 	}
 
-	if err := v.saveLocked(); err != nil {
+	if err := v.saveEntriesLocked(next); err != nil {
 		return VaultEntry{}, err
 	}
+	v.entries = next
 
 	// Return entry without exposing raw value in metadata.
 	entry.Value = ""
@@ -243,10 +247,10 @@ func (v *Vault) Remove(idOrLabel string) (bool, error) {
 		return false, nil
 	}
 
-	v.entries = kept
-	if err := v.saveLocked(); err != nil {
+	if err := v.saveEntriesLocked(kept); err != nil {
 		return false, err
 	}
+	v.entries = kept
 	return true, nil
 }
 
@@ -305,6 +309,9 @@ func (v *Vault) loadLocked() error {
 	if err := json.Unmarshal(data, &disk); err != nil {
 		return fmt.Errorf("privacy: corrupted vault file: %w", err)
 	}
+	if disk.KDF != kdfDeviceKey {
+		return fmt.Errorf("privacy: vault uses %q, expected %q", disk.KDF, kdfDeviceKey)
+	}
 	return v.decryptDiskLocked(&disk)
 }
 
@@ -328,7 +335,11 @@ func (v *Vault) decryptDiskLocked(disk *vaultDiskFormat) error {
 }
 
 func (v *Vault) saveLocked() error {
-	plain, err := json.Marshal(vaultPayload{Entries: v.entries})
+	return v.saveEntriesLocked(v.entries)
+}
+
+func (v *Vault) saveEntriesLocked(entries []VaultEntry) error {
+	plain, err := json.Marshal(vaultPayload{Entries: entries})
 	if err != nil {
 		return fmt.Errorf("privacy: failed to marshal vault payload: %w", err)
 	}

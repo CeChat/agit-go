@@ -3,6 +3,7 @@ package opencode
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -48,7 +49,7 @@ func discoverSQLite(dataDir string) ([]adapter.SessionRef, error) {
 	}
 
 	cacheDir := filepath.Join(dataDir, ".aggo-cache")
-	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
 		return nil, err
 	}
 
@@ -61,10 +62,10 @@ func discoverSQLite(dataDir string) ([]adapter.SessionRef, error) {
 		cachePath := filepath.Join(cacheDir, sanitizeFilenameID(row.ID)+".json")
 		updatedTime := millisToTime(row.TimeUpdated)
 
-		// Refresh cache if missing or stale compared to DB row time_updated.
+		// Refresh cache if missing, unknown updatedTime, or stale compared to DB row time_updated.
 		needExport := true
 		if st, err := os.Stat(cachePath); err == nil && !st.IsDir() && st.Size() > 0 {
-			if updatedTime.IsZero() || !updatedTime.After(st.ModTime().Add(time.Second)) {
+			if !updatedTime.IsZero() && !updatedTime.After(st.ModTime()) {
 				needExport = false
 			}
 		}
@@ -75,11 +76,8 @@ func discoverSQLite(dataDir string) ([]adapter.SessionRef, error) {
 			if err != nil || len(exported) == 0 {
 				continue
 			}
-			if err := os.WriteFile(cachePath, exported, 0o600); err != nil {
+			if err := writeFileAtomic(cacheDir, cachePath, exported, updatedTime); err != nil {
 				continue
-			}
-			if !updatedTime.IsZero() {
-				_ = os.Chtimes(cachePath, updatedTime, updatedTime)
 			}
 			raw = exported
 		} else {
@@ -142,7 +140,7 @@ func querySQLiteSessions(dbPath string) ([]sqliteSessionRow, error) {
 	if sqlite3Bin, err := exec.LookPath("sqlite3"); err == nil {
 		ctx, cancel := context.WithTimeout(context.Background(), sqliteCmdTimeout)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, sqlite3Bin, "-readonly", "-json", dbPath,
+		cmd := exec.CommandContext(ctx, sqlite3Bin, "-readonly", "-json", "-cmd", ".timeout 5000", "--", dbPath,
 			"SELECT id, COALESCE(title, '') AS title, COALESCE(directory, '') AS directory, COALESCE(parent_id, '') AS parent_id, COALESCE(time_created, 0) AS time_created, COALESCE(time_updated, 0) AS time_updated FROM session ORDER BY time_updated DESC;")
 		out, err := cmd.Output()
 		if err == nil {
@@ -218,13 +216,41 @@ func querySQLiteSessions(dbPath string) ([]sqliteSessionRow, error) {
 	return nil, errors.New("opencode: neither sqlite3, python3, nor opencode CLI available to read opencode.db")
 }
 
-func exportSQLiteSession(dbPath, sessionID string) ([]byte, error) {
-	if sqlite3Bin, err := exec.LookPath("sqlite3"); err == nil {
-		if data, err := exportViaSQLite3CLI(sqlite3Bin, dbPath, sessionID); err == nil && len(data) > 0 {
-			return data, nil
-		}
+func writeFileAtomic(dir, destPath string, data []byte, modTime time.Time) error {
+	tmp, err := os.CreateTemp(dir, ".tmp-*.json")
+	if err != nil {
+		return err
 	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if !modTime.IsZero() {
+		_ = os.Chtimes(tmpName, modTime, modTime)
+	}
+	if err := os.Rename(tmpName, destPath); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
 
+func exportSQLiteSession(dbPath, sessionID string) ([]byte, error) {
+	// Prefer single-connection python3 read transaction for snapshot consistency.
 	if pyBin, err := exec.LookPath("python3"); err == nil {
 		ctx, cancel := context.WithTimeout(context.Background(), sqliteCmdTimeout)
 		defer cancel()
@@ -235,10 +261,16 @@ func exportSQLiteSession(dbPath, sessionID string) ([]byte, error) {
 		}
 	}
 
+	if sqlite3Bin, err := exec.LookPath("sqlite3"); err == nil {
+		if data, err := exportViaSQLite3CLI(sqlite3Bin, dbPath, sessionID); err == nil && len(data) > 0 {
+			return data, nil
+		}
+	}
+
 	if ocBin, err := exec.LookPath("opencode"); err == nil {
 		ctx, cancel := context.WithTimeout(context.Background(), sqliteCmdTimeout)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, ocBin, "export", sessionID)
+		cmd := exec.CommandContext(ctx, ocBin, "export", "--", sessionID)
 		out, err := cmd.Output()
 		if err == nil {
 			cleaned := stripJSONPrefix(out, '{')
@@ -252,13 +284,13 @@ func exportSQLiteSession(dbPath, sessionID string) ([]byte, error) {
 }
 
 func exportViaSQLite3CLI(sqlite3Bin, dbPath, sessionID string) ([]byte, error) {
-	// Quote sessionID safely for SQLite string literal.
-	escapedID := "'" + strings.ReplaceAll(sessionID, "'", "''") + "'"
+	// Bind sessionID safely via hex blob cast to avoid SQL literal escaping issues.
+	escapedID := "CAST(X'" + hex.EncodeToString([]byte(sessionID)) + "' AS TEXT)"
 
 	runJSON := func(sql string) ([]map[string]any, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), sqliteCmdTimeout)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, sqlite3Bin, "-readonly", "-json", dbPath, sql)
+		cmd := exec.CommandContext(ctx, sqlite3Bin, "-readonly", "-json", "-cmd", ".timeout 5000", "--", dbPath, sql)
 		out, err := cmd.Output()
 		if err != nil {
 			return nil, err
@@ -345,71 +377,82 @@ func exportViaSQLite3CLI(sqlite3Bin, dbPath, sessionID string) ([]byte, error) {
 	return append(b, '\n'), nil
 }
 
-const pyListSessionsScript = `import json, sqlite3, sys
+const pyListSessionsScript = `import json, pathlib, sqlite3, sys
 db = sys.argv[1]
-con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-con.row_factory = sqlite3.Row
-cur = con.cursor()
-rows = cur.execute(
-    "SELECT id, COALESCE(title, '') AS title, COALESCE(directory, '') AS directory, "
-    "COALESCE(parent_id, '') AS parent_id, COALESCE(time_created, 0) AS time_created, "
-    "COALESCE(time_updated, 0) AS time_updated FROM session ORDER BY time_updated DESC"
-).fetchall()
-print(json.dumps([dict(r) for r in rows]))
+uri = pathlib.Path(db).resolve().as_uri() + "?mode=ro"
+con = sqlite3.connect(uri, uri=True, timeout=5.0)
+try:
+    con.execute("PRAGMA busy_timeout = 5000")
+    con.row_factory = sqlite3.Row
+    cur = con.cursor()
+    rows = cur.execute(
+        "SELECT id, COALESCE(title, '') AS title, COALESCE(directory, '') AS directory, "
+        "COALESCE(parent_id, '') AS parent_id, COALESCE(time_created, 0) AS time_created, "
+        "COALESCE(time_updated, 0) AS time_updated FROM session ORDER BY time_updated DESC"
+    ).fetchall()
+    print(json.dumps([dict(r) for r in rows]))
+finally:
+    con.close()
 `
 
-const pyExportSessionScript = `import json, sqlite3, sys
+const pyExportSessionScript = `import json, pathlib, sqlite3, sys
 db, sid = sys.argv[1], sys.argv[2]
-con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-con.row_factory = sqlite3.Row
-cur = con.cursor()
-srow = cur.execute(
+uri = pathlib.Path(db).resolve().as_uri() + "?mode=ro"
+con = sqlite3.connect(uri, uri=True, timeout=5.0, isolation_level=None)
+try:
+    con.execute("PRAGMA busy_timeout = 5000")
+    con.row_factory = sqlite3.Row
+    cur = con.cursor()
+    cur.execute("BEGIN DEFERRED")
+    srow = cur.execute(
     "SELECT id, COALESCE(title, '') AS title, COALESCE(directory, '') AS directory, "
     "COALESCE(parent_id, '') AS parent_id, COALESCE(version, '') AS version, "
     "COALESCE(time_created, 0) AS time_created, COALESCE(time_updated, 0) AS time_updated "
-    "FROM session WHERE id = ? LIMIT 1", (sid,)
-).fetchone()
-if srow is None:
-    sys.exit(1)
-mrows = cur.execute(
-    "SELECT id, time_created, data FROM message WHERE session_id = ? ORDER BY time_created ASC, id ASC",
-    (sid,)
-).fetchall()
-prows = cur.execute(
-    "SELECT id, message_id, time_created, data FROM part WHERE session_id = ? ORDER BY time_created ASC, id ASC",
-    (sid,)
-).fetchall()
-parts_by_msg = {}
-for pr in prows:
-    try:
-        pdata = json.loads(pr["data"])
-    except Exception:
-        continue
-    if isinstance(pdata, dict):
-        pdata.setdefault("id", pr["id"])
-        parts_by_msg.setdefault(pr["message_id"], []).append(pdata)
-messages = []
-for mr in mrows:
-    try:
-        mdata = json.loads(mr["data"])
-    except Exception:
-        mdata = {}
-    if not isinstance(mdata, dict):
-        mdata = {}
-    mdata.setdefault("id", mr["id"])
-    messages.append({"info": mdata, "parts": parts_by_msg.get(mr["id"], [])})
-doc = {
-    "info": {
-        "id": srow["id"],
-        "title": srow["title"],
-        "directory": srow["directory"],
-        "parentID": srow["parent_id"],
-        "version": srow["version"],
-        "time": {"created": srow["time_created"], "updated": srow["time_updated"]},
-    },
-    "messages": messages,
-}
-print(json.dumps(doc, separators=(",", ":")))
+        "FROM session WHERE id = ? LIMIT 1", (sid,)
+    ).fetchone()
+    if srow is None:
+        sys.exit(1)
+    mrows = cur.execute(
+        "SELECT id, time_created, data FROM message WHERE session_id = ? ORDER BY time_created ASC, id ASC",
+        (sid,)
+    ).fetchall()
+    prows = cur.execute(
+        "SELECT id, message_id, time_created, data FROM part WHERE session_id = ? ORDER BY time_created ASC, id ASC",
+        (sid,)
+    ).fetchall()
+    parts_by_msg = {}
+    for pr in prows:
+        try:
+            pdata = json.loads(pr["data"])
+        except Exception:
+            continue
+        if isinstance(pdata, dict):
+            pdata.setdefault("id", pr["id"])
+            parts_by_msg.setdefault(pr["message_id"], []).append(pdata)
+    messages = []
+    for mr in mrows:
+        try:
+            mdata = json.loads(mr["data"])
+        except Exception:
+            mdata = {}
+        if not isinstance(mdata, dict):
+            mdata = {}
+        mdata.setdefault("id", mr["id"])
+        messages.append({"info": mdata, "parts": parts_by_msg.get(mr["id"], [])})
+    doc = {
+        "info": {
+            "id": srow["id"],
+            "title": srow["title"],
+            "directory": srow["directory"],
+            "parentID": srow["parent_id"],
+            "version": srow["version"],
+            "time": {"created": srow["time_created"], "updated": srow["time_updated"]},
+        },
+        "messages": messages,
+    }
+    print(json.dumps(doc, separators=(",", ":")))
+finally:
+    con.close()
 `
 
 // mergeSessionRefs deduplicates refs by session ID, keeping the most recently

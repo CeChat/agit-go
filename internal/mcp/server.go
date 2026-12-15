@@ -11,6 +11,8 @@ import (
 	"sync"
 )
 
+const maxLineBytes = 4 * 1024 * 1024 // 4 MiB
+
 type registeredTool struct {
 	def     ToolDef
 	handler ToolHandler
@@ -75,6 +77,26 @@ func (s *Server) Tools() []ToolDef {
 	return out
 }
 
+func readLimitedLine(br *bufio.Reader, limit int) ([]byte, bool, error) {
+	var buf []byte
+	tooLong := false
+	for {
+		frag, err := br.ReadSlice('\n')
+		if !tooLong {
+			if len(buf)+len(frag) > limit {
+				tooLong = true
+				buf = nil
+			} else {
+				buf = append(buf, frag...)
+			}
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		return buf, tooLong, err
+	}
+}
+
 // Serve reads newline-delimited JSON-RPC 2.0 requests from r and writes responses to w
 // until EOF, a write error, or ctx cancellation.
 func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
@@ -83,12 +105,19 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		line, readErr := br.ReadBytes('\n')
-		trimmed := bytes.TrimSpace(line)
-		if len(trimmed) > 0 {
-			if resp, ok := s.HandleRequest(ctx, trimmed); ok {
-				if _, err := w.Write(append(resp, '\n')); err != nil {
-					return err
+		line, tooLong, readErr := readLimitedLine(br, maxLineBytes)
+		if tooLong {
+			resp := marshalResponse(errorResponse(nullID(), ErrCodeInvalidRequest, "request exceeds maximum line size"))
+			if _, err := w.Write(append(resp, '\n')); err != nil {
+				return err
+			}
+		} else {
+			trimmed := bytes.TrimSpace(line)
+			if len(trimmed) > 0 {
+				if resp, ok := s.HandleRequest(ctx, trimmed); ok {
+					if _, err := w.Write(append(resp, '\n')); err != nil {
+						return err
+					}
 				}
 			}
 		}
@@ -107,6 +136,13 @@ func (s *Server) HandleRequest(ctx context.Context, raw []byte) ([]byte, bool) {
 	var req Request
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return marshalResponse(errorResponse(nullID(), ErrCodeParseError, fmt.Sprintf("parse error: %v", err))), true
+	}
+	if req.JSONRPC != "2.0" {
+		id := req.ID
+		if id == nil {
+			id = nullID()
+		}
+		return marshalResponse(errorResponse(id, ErrCodeInvalidRequest, `invalid jsonrpc version: expected "2.0"`)), true
 	}
 	if req.Method == "" {
 		if req.ID == nil {
@@ -154,6 +190,16 @@ type toolCallParams struct {
 	Arguments json.RawMessage `json:"arguments,omitempty"`
 }
 
+func invokeToolSafely(ctx context.Context, handler ToolHandler, args json.RawMessage) (res ToolResult, err error, panicked any) {
+	defer func() {
+		if r := recover(); r != nil {
+			panicked = r
+		}
+	}()
+	res, err = handler(ctx, args)
+	return res, err, nil
+}
+
 func (s *Server) handleToolCall(ctx context.Context, id *json.RawMessage, params json.RawMessage) Response {
 	var p toolCallParams
 	if len(params) == 0 || json.Unmarshal(params, &p) != nil || p.Name == "" {
@@ -172,7 +218,10 @@ func (s *Server) handleToolCall(ctx context.Context, id *json.RawMessage, params
 		args = json.RawMessage(`{}`)
 	}
 
-	res, err := tool.handler(ctx, args)
+	res, err, panicked := invokeToolSafely(ctx, tool.handler, args)
+	if panicked != nil {
+		return errorResponse(id, ErrCodeInternalError, fmt.Sprintf("tool %s panicked: %v", p.Name, panicked))
+	}
 	if err != nil {
 		return resultResponse(id, ErrorResult(err.Error()))
 	}

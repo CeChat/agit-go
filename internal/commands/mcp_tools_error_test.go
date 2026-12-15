@@ -139,10 +139,10 @@ func TestMCPToolsError_TableDrivenNegativeAndEdge(t *testing.T) {
 			wantSubstr: "expected owner/repo",
 		},
 		{
-			name:       "log_nonexistent_repo",
-			tool:       "agit_log",
-			rawArgs:    `{"ref":"nobody/missing@main"}`,
-			wantErr:    true,
+			name:    "log_nonexistent_repo",
+			tool:    "agit_log",
+			rawArgs: `{"ref":"nobody/missing@main"}`,
+			wantErr: true,
 		},
 		{
 			name:       "log_negative_limit_defaults_to_20",
@@ -174,10 +174,10 @@ func TestMCPToolsError_TableDrivenNegativeAndEdge(t *testing.T) {
 			wantSubstr: "ref is required",
 		},
 		{
-			name:       "show_nonexistent_repo",
-			tool:       "agit_show",
-			rawArgs:    `{"ref":"nobody/missing@main"}`,
-			wantErr:    true,
+			name:    "show_nonexistent_repo",
+			tool:    "agit_show",
+			rawArgs: `{"ref":"nobody/missing@main"}`,
+			wantErr: true,
 		},
 		// agit_search
 		{
@@ -217,10 +217,10 @@ func TestMCPToolsError_TableDrivenNegativeAndEdge(t *testing.T) {
 			wantSubstr: "ref is required",
 		},
 		{
-			name:       "context_nonexistent_branch",
-			tool:       "agit_context",
-			rawArgs:    `{"ref":"cechat/omp-demo@no-such-branch"}`,
-			wantErr:    true,
+			name:    "context_nonexistent_branch",
+			tool:    "agit_context",
+			rawArgs: `{"ref":"cechat/omp-demo@no-such-branch"}`,
+			wantErr: true,
 		},
 		// agit_diff
 		{
@@ -259,10 +259,10 @@ func TestMCPToolsError_TableDrivenNegativeAndEdge(t *testing.T) {
 			wantSubstr: `"added"`,
 		},
 		{
-			name:       "diff_nonexistent_target_branch",
-			tool:       "agit_diff",
-			rawArgs:    `{"base":"cechat/omp-demo@main","target":"nonexistent-branch"}`,
-			wantErr:    true,
+			name:    "diff_nonexistent_target_branch",
+			tool:    "agit_diff",
+			rawArgs: `{"base":"cechat/omp-demo@main","target":"nonexistent-branch"}`,
+			wantErr: true,
 		},
 		// agit_scan
 		{
@@ -280,10 +280,10 @@ func TestMCPToolsError_TableDrivenNegativeAndEdge(t *testing.T) {
 			wantSubstr: "ref is required",
 		},
 		{
-			name:       "scan_nonexistent_repo",
-			tool:       "agit_scan",
-			rawArgs:    `{"ref":"nobody/missing@main"}`,
-			wantErr:    true,
+			name:    "scan_nonexistent_repo",
+			tool:    "agit_scan",
+			rawArgs: `{"ref":"nobody/missing@main"}`,
+			wantErr: true,
 		},
 	}
 

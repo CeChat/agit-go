@@ -37,9 +37,31 @@ type Repo struct {
 
 // Open returns a Repo handle for $AGIT_HOME/repos/<owner>/<name>.
 func Open(owner, name string) (*Repo, error) {
+	if err := validateRepoSegment("owner", owner); err != nil {
+		return nil, err
+	}
+	if err := validateRepoSegment("name", name); err != nil {
+		return nil, err
+	}
+	reposRoot, err := infra.ReposDir()
+	if err != nil {
+		return nil, err
+	}
 	dir, err := infra.RepoDir(owner, name)
 	if err != nil {
 		return nil, err
+	}
+	absRoot, err := filepath.Abs(reposRoot)
+	if err != nil {
+		return nil, fmt.Errorf("resolve repos root: %w", err)
+	}
+	absTarget, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve repo dir: %w", err)
+	}
+	rel, err := filepath.Rel(absRoot, absTarget)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+		return nil, fmt.Errorf("repository path %q escapes repos root", dir)
 	}
 	return &Repo{
 		Owner: owner,
@@ -75,6 +97,9 @@ func (r *Repo) Init(ctx context.Context, defaultBranch string) error {
 	branch := strings.TrimSpace(defaultBranch)
 	if branch == "" {
 		branch = defaultGitBranch
+	}
+	if err := validateGitArg("branch", branch); err != nil {
+		return err
 	}
 	if err := os.MkdirAll(r.Dir, 0o755); err != nil {
 		return fmt.Errorf("create repo dir %s: %w", r.Dir, err)
@@ -317,14 +342,26 @@ func (r *Repo) CreateBranch(ctx context.Context, name string, startPoint string,
 	if strings.TrimSpace(name) == "" {
 		return errors.New("branch name is required")
 	}
+	if err := validateGitArg("branch", name); err != nil {
+		return err
+	}
+	if strings.TrimSpace(startPoint) != "" {
+		if err := validateGitArg("startPoint", startPoint); err != nil {
+			return err
+		}
+	}
 	var args []string
 	if checkout {
 		args = []string{"checkout", "-b", name}
+		if strings.TrimSpace(startPoint) != "" {
+			args = append(args, startPoint)
+		}
+		args = append(args, "--")
 	} else {
-		args = []string{"branch", name}
-	}
-	if strings.TrimSpace(startPoint) != "" {
-		args = append(args, startPoint)
+		args = []string{"branch", "--", name}
+		if strings.TrimSpace(startPoint) != "" {
+			args = append(args, startPoint)
+		}
 	}
 	_, err := infra.RunGit(ctx, r.Dir, nil, args...)
 	return err
@@ -335,11 +372,14 @@ func (r *Repo) DeleteBranch(ctx context.Context, name string, force bool) error 
 	if strings.TrimSpace(name) == "" {
 		return errors.New("branch name is required")
 	}
+	if err := validateGitArg("branch", name); err != nil {
+		return err
+	}
 	flag := "-d"
 	if force {
 		flag = "-D"
 	}
-	_, err := infra.RunGit(ctx, r.Dir, nil, "branch", flag, name)
+	_, err := infra.RunGit(ctx, r.Dir, nil, "branch", flag, "--", name)
 	return err
 }
 
@@ -361,7 +401,10 @@ func (r *Repo) Checkout(ctx context.Context, ref string) error {
 	if strings.TrimSpace(ref) == "" {
 		return errors.New("checkout target is required")
 	}
-	_, err := infra.RunGit(ctx, r.Dir, nil, "checkout", ref)
+	if err := validateGitArg("ref", ref); err != nil {
+		return err
+	}
+	_, err := infra.RunGit(ctx, r.Dir, nil, "checkout", ref, "--")
 	return err
 }
 
@@ -380,11 +423,19 @@ func (r *Repo) CreateTag(ctx context.Context, name string, ref string, message s
 	if strings.TrimSpace(name) == "" {
 		return errors.New("tag name is required")
 	}
+	if err := validateGitArg("tag", name); err != nil {
+		return err
+	}
+	if strings.TrimSpace(ref) != "" {
+		if err := validateGitArg("ref", ref); err != nil {
+			return err
+		}
+	}
 	var args []string
 	if strings.TrimSpace(message) != "" {
-		args = []string{"tag", "-a", name, "-m", message}
+		args = []string{"tag", "-a", "-m", message, "--", name}
 	} else {
-		args = []string{"tag", name}
+		args = []string{"tag", "--", name}
 	}
 	if strings.TrimSpace(ref) != "" {
 		args = append(args, ref)
@@ -412,7 +463,10 @@ func (r *Repo) Log(ctx context.Context, ref string, limit int) ([]CommitInfo, er
 		args = append(args, "-n", strconv.Itoa(limit))
 	}
 	if strings.TrimSpace(ref) != "" {
-		args = append(args, ref)
+		if err := validateGitArg("ref", ref); err != nil {
+			return nil, err
+		}
+		args = append(args, ref, "--")
 	}
 	res, err := infra.RunGit(ctx, r.Dir, nil, args...)
 	if err != nil {
@@ -442,6 +496,9 @@ func (r *Repo) ShowMeta(ctx context.Context, ref string) (*meta.SessionMeta, err
 	if strings.TrimSpace(ref) == "" {
 		ref = "HEAD"
 	}
+	if err := validateGitArg("ref", ref); err != nil {
+		return nil, err
+	}
 	spec := fmt.Sprintf("%s:%s/%s", ref, storage.SessionDirName, storage.MetaFileName)
 	res, err := infra.RunGit(ctx, r.Dir, nil, "show", spec)
 	if err != nil {
@@ -460,6 +517,9 @@ func (r *Repo) ShowMeta(ctx context.Context, ref string) (*meta.SessionMeta, err
 func (r *Repo) ShowRaw(ctx context.Context, ref string) ([]byte, error) {
 	if strings.TrimSpace(ref) == "" {
 		ref = "HEAD"
+	}
+	if err := validateGitArg("ref", ref); err != nil {
+		return nil, err
 	}
 	if m, err := r.ShowMeta(ctx, ref); err == nil && m.EffectiveLayout() == meta.LayoutV1 {
 		if m.IsFileLine() {
@@ -544,6 +604,9 @@ func (r *Repo) ShowSession(ctx context.Context, ref string) (*adapter.Session, e
 	if strings.TrimSpace(ref) == "" {
 		ref = "HEAD"
 	}
+	if err := validateGitArg("ref", ref); err != nil {
+		return nil, err
+	}
 
 	m, metaErr := r.ShowMeta(ctx, ref)
 	if metaErr == nil && m != nil && m.EffectiveLayout() == meta.LayoutV1 {
@@ -572,7 +635,10 @@ func (r *Repo) ShowSession(ctx context.Context, ref string) (*adapter.Session, e
 
 		cache := make(map[string]adapter.Event, len(manifest.EventHashes))
 		events := make([]adapter.Event, 0, len(manifest.EventHashes))
-		for _, h := range manifest.EventHashes {
+		for i, h := range manifest.EventHashes {
+			if !isValidSHA256Hex(h) {
+				return nil, fmt.Errorf("invalid event %d hash %q: must be 64-char lowercase hex", i, h)
+			}
 			if ev, ok := cache[h]; ok {
 				events = append(events, ev)
 				continue
@@ -585,6 +651,9 @@ func (r *Repo) ShowSession(ctx context.Context, ref string) (*adapter.Session, e
 			var ev adapter.Event
 			if err := json.Unmarshal([]byte(evRes.Stdout), &ev); err != nil {
 				return nil, fmt.Errorf("parse event %s: %w", h, err)
+			}
+			if actualHash := transcript.HashEvent(ev); actualHash != h {
+				return nil, fmt.Errorf("event %d hash mismatch: expected %s, got %s", i, h, actualHash)
 			}
 			cache[h] = ev
 			events = append(events, ev)
@@ -631,6 +700,12 @@ func (r *Repo) DiffBranches(ctx context.Context, baseRef, targetRef string) (*Br
 	if strings.TrimSpace(baseRef) == "" || strings.TrimSpace(targetRef) == "" {
 		return nil, errors.New("baseRef and targetRef are required")
 	}
+	if err := validateGitArg("baseRef", baseRef); err != nil {
+		return nil, err
+	}
+	if err := validateGitArg("targetRef", targetRef); err != nil {
+		return nil, err
+	}
 
 	baseSess, err := r.ShowSession(ctx, baseRef)
 	if err != nil {
@@ -641,7 +716,7 @@ func (r *Repo) DiffBranches(ctx context.Context, baseRef, targetRef string) (*Br
 		return nil, fmt.Errorf("load target session %s: %w", targetRef, err)
 	}
 
-	statRes, err := infra.RunGit(ctx, r.Dir, nil, "diff", "--stat", baseRef+".."+targetRef)
+	statRes, err := infra.RunGit(ctx, r.Dir, nil, "diff", "--stat", baseRef+".."+targetRef, "--")
 	if err != nil {
 		return nil, err
 	}
@@ -667,13 +742,16 @@ func (r *Repo) MergeBranch(ctx context.Context, sourceBranch string, message str
 	if strings.TrimSpace(sourceBranch) == "" {
 		return "", errors.New("source branch is required")
 	}
+	if err := validateGitArg("sourceBranch", sourceBranch); err != nil {
+		return "", err
+	}
 	args := []string{"merge"}
 	if strings.TrimSpace(message) != "" {
 		args = append(args, "--no-ff", "-m", message)
 	} else {
 		args = append(args, "--no-edit")
 	}
-	args = append(args, sourceBranch)
+	args = append(args, "--", sourceBranch)
 	if _, err := infra.RunGit(ctx, r.Dir, nil, args...); err != nil {
 		return "", err
 	}
@@ -685,7 +763,10 @@ func (r *Repo) CherryPick(ctx context.Context, commitRef string) (string, error)
 	if strings.TrimSpace(commitRef) == "" {
 		return "", errors.New("commit ref is required")
 	}
-	if _, err := infra.RunGit(ctx, r.Dir, nil, "cherry-pick", commitRef); err != nil {
+	if err := validateGitArg("commitRef", commitRef); err != nil {
+		return "", err
+	}
+	if _, err := infra.RunGit(ctx, r.Dir, nil, "cherry-pick", "--", commitRef); err != nil {
 		return "", err
 	}
 	return r.headCommit(ctx)
@@ -696,7 +777,10 @@ func (r *Repo) Revert(ctx context.Context, commitRef string) (string, error) {
 	if strings.TrimSpace(commitRef) == "" {
 		return "", errors.New("commit ref is required")
 	}
-	if _, err := infra.RunGit(ctx, r.Dir, nil, "revert", "--no-edit", commitRef); err != nil {
+	if err := validateGitArg("commitRef", commitRef); err != nil {
+		return "", err
+	}
+	if _, err := infra.RunGit(ctx, r.Dir, nil, "revert", "--no-edit", "--", commitRef); err != nil {
 		return "", err
 	}
 	return r.headCommit(ctx)
@@ -766,9 +850,17 @@ func (r *Repo) WorktreeAdd(ctx context.Context, path, branch string, createBranc
 		if strings.TrimSpace(branch) == "" {
 			return errors.New("branch name is required when createBranch is true")
 		}
-		args = append(args, "-b", branch, path)
+		if err := validateGitArg("branch", branch); err != nil {
+			return err
+		}
+		args = append(args, "-b", branch, "--", path)
 	} else {
-		args = append(args, path)
+		if strings.TrimSpace(branch) != "" {
+			if err := validateGitArg("branch", branch); err != nil {
+				return err
+			}
+		}
+		args = append(args, "--", path)
 		if strings.TrimSpace(branch) != "" {
 			args = append(args, branch)
 		}
@@ -786,7 +878,7 @@ func (r *Repo) WorktreeRemove(ctx context.Context, path string, force bool) erro
 	if force {
 		args = append(args, "--force")
 	}
-	args = append(args, path)
+	args = append(args, "--", path)
 	_, err := infra.RunGit(ctx, r.Dir, nil, args...)
 	return err
 }
@@ -837,7 +929,13 @@ func (r *Repo) AddRemote(ctx context.Context, name, url string) error {
 	if strings.TrimSpace(name) == "" || strings.TrimSpace(url) == "" {
 		return errors.New("remote name and url are required")
 	}
-	_, err := infra.RunGit(ctx, r.Dir, nil, "remote", "add", name, url)
+	if err := validateGitArg("remote name", name); err != nil {
+		return err
+	}
+	if err := validateGitArg("remote url", url); err != nil {
+		return err
+	}
+	_, err := infra.RunGit(ctx, r.Dir, nil, "remote", "add", "--", name, url)
 	return err
 }
 
@@ -910,4 +1008,47 @@ func splitLines(s string) []string {
 		}
 	}
 	return out
+}
+
+func validateRepoSegment(label, s string) error {
+	if s == "" {
+		return fmt.Errorf("invalid repository %s: must not be empty", label)
+	}
+	if s == "." || s == ".." {
+		return fmt.Errorf("invalid repository %s %q", label, s)
+	}
+	if strings.HasPrefix(s, "-") {
+		return fmt.Errorf("invalid repository %s %q: must not start with '-'", label, s)
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || r == '/' || r == '\\' {
+			return fmt.Errorf("invalid repository %s %q: contains forbidden character", label, s)
+		}
+	}
+	return nil
+}
+
+func validateGitArg(label, s string) error {
+	if strings.HasPrefix(s, "-") {
+		return fmt.Errorf("invalid %s %q: must not start with '-'", label, s)
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("invalid %s %q: contains control character", label, s)
+		}
+	}
+	return nil
+}
+
+func isValidSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }

@@ -219,7 +219,7 @@ func TestScanText_FalsePositives(t *testing.T) {
 		`api_key = "your_api_key_placeholder_here"`,
 		`secret = "example_dummy_value_12345678"`,
 		`token = "550e8400-e29b-41d4-a716-446655440000"`, // UUID
-		`api_key = "aaaaaaaaaaaaaaaaaaaaaaaa"`,             // low entropy
+		`api_key = "aaaaaaaaaaaaaaaaaaaaaaaa"`,           // low entropy
 		`token = "https://example.com/oauth/callback/path"`,
 		`secret = "/usr/local/share/certs/bundle.pem"`,
 		"postgres://localhost:5432/mydb", // no password
@@ -247,7 +247,7 @@ func TestScanText_CustomLiteralsAndAllowlist(t *testing.T) {
 		"codename is project-apollo-42 and pet is my-dog-name",
 		"allowed aws: AKIA" + "IOSFODNN7EXAMPLE",
 		"ignored pat: ghp" + "_000000000000000000000000000000000000",
-		"pragma line: ghp" + "_1234567890abcdefghijklmnopqrstuvwxyz // agit:allow-secret",
+		"pragma line: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c // agit:allow-secret",
 		"real pat: ghp" + "_9876543210zyxwvutsrqponmlkjihgfedcba",
 	}, "\n")
 
@@ -330,4 +330,87 @@ func TestScannerConcurrentSafety(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestScanText_InlineAllowPragmaHardening(t *testing.T) {
+	scanner, err := New(Options{
+		CustomSecrets: []string{"vault-secret-token-42"},
+	})
+	if err != nil {
+		t.Fatalf("New() error: %v", err)
+	}
+
+	// Custom secret and SeverityCritical findings must NOT be suppressed by agit:allow-secret.
+	unsuppressible := []struct {
+		name       string
+		line       string
+		wantRuleID string
+	}{
+		{
+			name:       "custom_secret",
+			line:       "token = vault-secret-token-42 // agit:allow-secret",
+			wantRuleID: "custom_secret",
+		},
+		{
+			name:       "github_pat critical",
+			line:       "tok = ghp" + "_1234567890abcdefghijklmnopqrstuvwxyz // agit:allow-secret",
+			wantRuleID: "github_pat",
+		},
+		{
+			name:       "aws_access_key critical",
+			line:       "key = AKIA" + "IOSFODNN7EXAMPLE // agit:allow-secret",
+			wantRuleID: "aws_access_key",
+		},
+		{
+			name:       "private_key_pem critical",
+			line:       "-----BEGIN PRIVATE KEY----- // agit:allow-secret",
+			wantRuleID: "private_key_pem",
+		},
+	}
+	for _, tc := range unsuppressible {
+		t.Run(tc.name, func(t *testing.T) {
+			findings := scanner.ScanText(tc.line)
+			if len(findings) == 0 || findings[0].RuleID != tc.wantRuleID {
+				t.Fatalf("expected finding %q despite pragma, got %+v", tc.wantRuleID, findings)
+			}
+		})
+	}
+
+	// Non-critical, non-custom findings can still be suppressed by inline pragma.
+	allowed := []string{
+		"jwt = eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c // agit:allow-secret",
+		`api_key = "k9X#mP2qL8vR4nT7wZ1bC5fJ3hD6yG0s" // agit:allow-secret`,
+	}
+	for _, line := range allowed {
+		if findings := scanner.ScanText(line); len(findings) != 0 {
+			t.Errorf("expected pragma to suppress non-critical finding on %q, got %+v", line, findings)
+		}
+	}
+}
+
+func TestScanText_PEMPrivateKeyFullAndTruncated(t *testing.T) {
+	scanner := Default()
+
+	fullPEM := "before\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAn9k3x8AbCdEfGhIjKlMnOpQrStUvWxYz\n0123456789+/ABCDEFGHIJKLMNOPQRST==\n-----END RSA PRIVATE KEY-----\nafter"
+	findings := scanner.ScanText(fullPEM)
+	if len(findings) != 1 {
+		t.Fatalf("expected 1 finding for full PEM, got %d: %+v", len(findings), findings)
+	}
+	if !strings.HasPrefix(findings[0].Match, "-----BEGIN RSA PRIVATE KEY-----") ||
+		!strings.HasSuffix(findings[0].Match, "-----END RSA PRIVATE KEY-----") {
+		t.Fatalf("full PEM match did not span entire block: %q", findings[0].Match)
+	}
+
+	truncPEM := "before\n-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIP0123456789abcdefghijklmnopqrstuvwxyzAB\nCDEFGHIJKLMNOPQRSTUVWXYZ0123456789==\nNormal trailing prose here."
+	truncFindings := scanner.ScanText(truncPEM)
+	if len(truncFindings) != 1 {
+		t.Fatalf("expected 1 finding for truncated PEM, got %d: %+v", len(truncFindings), truncFindings)
+	}
+	if !strings.Contains(truncFindings[0].Match, "MHcCAQEEIP0123456789") ||
+		!strings.Contains(truncFindings[0].Match, "CDEFGHIJKLMNOPQRSTUVWXYZ0123456789==") {
+		t.Fatalf("truncated PEM match missed base64 body lines: %q", truncFindings[0].Match)
+	}
+	if strings.Contains(truncFindings[0].Match, "Normal trailing prose") {
+		t.Fatalf("truncated PEM match consumed trailing prose: %q", truncFindings[0].Match)
+	}
 }

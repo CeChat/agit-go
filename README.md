@@ -1,10 +1,10 @@
 # aggo
 
 [![CI](https://github.com/CeChat/agit-go/actions/workflows/ci.yml/badge.svg)](https://github.com/CeChat/agit-go/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/release-v0.3.4-blue)](https://github.com/CeChat/agit-go/releases/tag/v0.3.4)
+[![Release](https://img.shields.io/badge/release-v0.3.5-blue)](https://github.com/CeChat/agit-go/releases/tag/v0.3.5)
 [![Pure Go](https://img.shields.io/badge/Go-CGO__ENABLED%3D0-00ADD8?logo=go)](go.mod)
 [![Layout v1](https://img.shields.io/badge/Storage-Layout%20v1%20Verified-brightgreen)](docs/architecture.md)
-[![White-box Coverage](https://img.shields.io/badge/coverage-90.9%25-brightgreen)](AGENTS.md)
+[![White-box Coverage](https://img.shields.io/badge/coverage-88%25%2B-brightgreen)](AGENTS.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 **Git-native version control, cryptographic provenance, fail-closed privacy, and cross-runtime resume for AI coding agent sessions — compiled into a single static Go binary (`CGO_ENABLED=0`).**
@@ -67,7 +67,7 @@ flowchart LR
 
 ## 60-Second Quickstart
 
-### 1. Install `aggo` v0.3.4
+### 1. Install `aggo` v0.3.5
 
 Install the verified static binary from GitHub Releases (Linux & macOS, checks `SHA256SUMS`), or install directly with Go:
 
@@ -75,8 +75,8 @@ Install the verified static binary from GitHub Releases (Linux & macOS, checks `
 # Option A: One-line static release installer (Linux & macOS)
 curl -fsSL https://raw.githubusercontent.com/CeChat/agit-go/main/scripts/install.sh | sh
 
-# Option B: Go install (pinned to v0.3.4)
-go install github.com/CeChat/agit-go/cmd/aggo@v0.3.4
+# Option B: Go install (pinned to v0.3.5)
+go install github.com/CeChat/agit-go/cmd/aggo@v0.3.5
 
 # Verify your local environment, Ed25519 key, and 16 registered runtimes
 aggo doctor
@@ -151,7 +151,7 @@ All 16 runtimes implement `adapter.Adapter` (`internal/adapter/types.go`) and re
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
 | **OMP (`oh-my-pi`) ★** | `omp` (`oh-my-pi`) | **Verified** | Yes | Yes (`omp --session`) | **Yes + `agit-hook.mjs`** | **Yes** (`--mode rpc`, steer) | First-class v19.6.1 multi-agent parent + parallel `task` subagent discovery, 256-byte Title Slot, `activeLeafId` |
 | **Pi** | `pi` | **Verified** | Yes | Yes (`pi --session`) | Yes | Yes (`--mode rpc`, steer) | Branching JSONL, shared-env OMP/Pi disambiguation, FIFO `toolCallId` pairing |
-| **Codex CLI** | `codex` (`cx`, `chatgpt-desktop`, `codex-app`) | **Verified** | Yes | Yes (`codex resume`) | Yes | Yes (`app-server`, steer) | Multi-turn agentic sessions, tool calls, high-precision float parity |
+| **Codex CLI** | `codex` (`cx`, `chatgpt`, `chatgpt-app`, `chatgpt-desktop`, `codex-app`) | **Verified** | Yes | Yes (`codex resume`) | Yes | Yes (`app-server`, steer) | Multi-turn agentic sessions, tool calls, high-precision float parity |
 | **OpenCode** | `opencode` | **Verified** | Yes | Yes (`opencode`) | Yes | Yes (`run --format json`) | Zero-CGO SQLite (`opencode.db`) discovery & export, `reasoning` blocks, tool error parsing |
 | **Claude Code** | `claude-code` (`claude`, `cc`) | — | Yes | Yes (`claude --resume`) | Yes | Yes (`stream-json`, steer) | Full session transcript, tool blocks, and cross-runtime resume |
 | **Gemini CLI** | `gemini-cli` (`gemini`) | — | Yes | Yes (`gemini --resume`) | Yes | — | Native session discovery, rendering, and resume |
@@ -174,7 +174,7 @@ All 16 runtimes implement `adapter.Adapter` (`internal/adapter/types.go`) and re
 - **Persistent Hub Auth & Automatic Token Refresh**: `aggo login` polls the OAuth device flow and persists `refresh_token` and `refresh_expires_at` in `~/.agit/credentials.json` (`0600`). Hub API and Git smart-HTTP calls proactively refresh tokens within 60 seconds of expiry via `POST /api/auth/refresh`, automatically retry once on HTTP `401` or Git auth failures under mutex and disk-rotation protection, and redact `Authorization: Bearer` headers from error output.
 - **Fail-Closed Privacy, Secret Vault & Ed25519 Signing**: Combines a 13-rule + Shannon entropy secret scanner (`aggo scan --fail` exits with semantic code `7`), deterministic redaction (secrets, local paths, emails, IPs), an encrypted local vault (`aggo secrets`), WebCrypto-compatible AES-256-GCM encrypted sharing envelopes (`aggo share`), and Ed25519-signed commit provenance.
 - **8-Tool MCP Server & Remote Control (`aggo rc`)**: Run `aggo mcp` for a JSON-RPC 2.0 stdio MCP server exposing `agit_status`, `agit_discover`, `agit_log`, `agit_show`, `agit_search`, `agit_context`, `agit_diff`, and `agit_scan`. Run `aggo rc start` to launch `agitd` — an HTTP + WebSocket supervisor daemon with live steering, capability reporting, and tunnel support across 6 supervised runtimes.
-- **Zero-CGO Static Releases & Multi-Distro Verification**: Every tagged release compiles stripped static binaries (`CGO_ENABLED=0`, 4 direct Go dependencies) across 5 targets (`linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, `windows/amd64`) with `SHA256SUMS`. CI asserts zero `GLIBC_` dynamic symbol dependencies via `objdump -T` and executes container smoke tests on `alpine:3`, `debian:11`, and `ubuntu:24.04` (including QEMU `linux/arm64`).
+- **Zero-CGO Static Releases & Multi-Distro Verification**: Every tagged release compiles stripped static binaries (`CGO_ENABLED=0`, 4 direct Go dependencies) across 5 targets (`linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, `windows/amd64`) with `SHA256SUMS`. CI asserts zero `GLIBC_` dynamic symbol dependencies via `objdump -T` (amd64) and zero dynamic `NEEDED` entries via `readelf -d` (arm64), and executes container smoke tests on `alpine:3`, `debian:11`, and `ubuntu:24.04` (including QEMU `linux/arm64`).
 
 ---
 
@@ -188,13 +188,13 @@ All 16 runtimes implement `adapter.Adapter` (`internal/adapter/types.go`) and re
 | **[`docs/privacy-and-rc.md`](docs/privacy-and-rc.md)** | Secret scanner, Shannon entropy, encrypted vault, deterministic redactor, fail-closed policy pipeline, WebCrypto AES-256-GCM envelopes, and `agitd` RC daemon + `PermissionMode`. |
 | **[`agent.md`](agent.md)** | AI Agent Operating Manual — concise quick-start entry point for coding agents using `aggo`. |
 | **[`AGENTS.md`](AGENTS.md)** | Multi-Agent Engineering Playbook — P0 security invariants, Layout v1 & Hub refresh rules, MCP tools, OMP v19.6.1 invariants, and contributor checklists. |
-| **[`CHANGELOG.md`](CHANGELOG.md)** | Full release history from `v0.3.0` through `v0.3.4`. |
+| **[`CHANGELOG.md`](CHANGELOG.md)** | Full release history from `v0.3.0` through `v0.3.5`. |
 
 ---
 
 ## Development & Testing
 
-Baseline quality: **90.9% white-box test coverage** across **34 packages** under `-race`.
+Baseline quality: **88%+ white-box test coverage** across **34 packages** under `-race`.
 
 ```bash
 make test-race    # go vet ./... && go test -race -count=1 ./...

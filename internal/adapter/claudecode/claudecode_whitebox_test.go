@@ -1,6 +1,7 @@
 package claudecode
 
 import (
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
@@ -205,5 +206,69 @@ func TestClaudeCodeRenderRecordClassDiscoverAndInstallSafety(t *testing.T) {
 	}
 	if _, err := a.Locate("missing-cc"); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("expected ErrNotExist, got %v", err)
+	}
+}
+
+func TestClaudeCodeParallelToolCallsParseRenderAndPerms(t *testing.T) {
+	cfgDir := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", cfgDir)
+	a := New()
+
+	// Parse parallel tool_use blocks and verify tool_result resolves real tool names.
+	jsonl := strings.Join([]string{
+		`{"type":"assistant","sessionId":"cc-par","cwd":"/work","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Read","input":{"file_path":"a.go"}},{"type":"tool_use","id":"toolu_2","name":"Bash","input":{"command":"go test"}}]}}`,
+		`{"type":"user","sessionId":"cc-par","cwd":"/work","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"package main"},{"type":"tool_result","tool_use_id":"toolu_2","content":"PASS"}]}}`,
+	}, "\n") + "\n"
+	sess, err := a.Parse([]byte(jsonl))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if len(sess.Events) != 4 {
+		t.Fatalf("events = %d, want 4: %+v", len(sess.Events), sess.Events)
+	}
+	if sess.Events[2].Kind != adapter.EventToolResult || sess.Events[2].Tool != "Read" {
+		t.Fatalf("event[2] = %+v, want Tool=Read", sess.Events[2])
+	}
+	if sess.Events[3].Kind != adapter.EventToolResult || sess.Events[3].Tool != "Bash" {
+		t.Fatalf("event[3] = %+v, want Tool=Bash", sess.Events[3])
+	}
+
+	// Render parallel tool calls and verify FIFO tool_use_id pairing.
+	rendered, err := a.Render(sess)
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	var useIDs, resIDs []string
+	for _, line := range strings.Split(strings.TrimSpace(string(rendered)), "\n") {
+		var rec map[string]any
+		if json.Unmarshal([]byte(line), &rec) != nil {
+			continue
+		}
+		msg, _ := rec["message"].(map[string]any)
+		blocks, _ := msg["content"].([]any)
+		for _, b := range blocks {
+			bm, _ := b.(map[string]any)
+			switch strVal(bm["type"]) {
+			case "tool_use":
+				useIDs = append(useIDs, strVal(bm["id"]))
+			case "tool_result":
+				resIDs = append(resIDs, strVal(bm["tool_use_id"]))
+			}
+		}
+	}
+	if len(useIDs) != 2 || len(resIDs) != 2 || useIDs[0] == useIDs[1] || resIDs[0] != useIDs[0] || resIDs[1] != useIDs[1] {
+		t.Fatalf("FIFO pairing mismatch: useIDs=%v resIDs=%v", useIDs, resIDs)
+	}
+
+	// Verify restrictive Install permissions (0700 dir, 0600 file).
+	inst, err := a.Install(sess, nil, "other", "/work")
+	if err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	if st, err := os.Stat(filepath.Dir(inst.Path)); err != nil || st.Mode().Perm() != 0o700 {
+		t.Fatalf("dir perm = %v (err=%v), want 0700", st.Mode().Perm(), err)
+	}
+	if st, err := os.Stat(inst.Path); err != nil || st.Mode().Perm() != 0o600 {
+		t.Fatalf("file perm = %v (err=%v), want 0600", st.Mode().Perm(), err)
 	}
 }

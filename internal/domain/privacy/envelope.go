@@ -30,11 +30,11 @@ const (
 )
 
 var (
-	ErrInvalidKey       = errors.New("privacy: invalid encryption key (must be 32 bytes)")
-	ErrInvalidEnvelope  = errors.New("privacy: invalid envelope")
-	ErrKeyMismatch      = errors.New("privacy: key ID mismatch")
-	ErrDecryptFailed    = errors.New("privacy: authentication or decryption failed")
-	ErrInvalidFragment  = errors.New("privacy: invalid key fragment")
+	ErrInvalidKey      = errors.New("privacy: invalid encryption key (must be 32 bytes)")
+	ErrInvalidEnvelope = errors.New("privacy: invalid envelope")
+	ErrKeyMismatch     = errors.New("privacy: key ID mismatch")
+	ErrDecryptFailed   = errors.New("privacy: authentication or decryption failed")
+	ErrInvalidFragment = errors.New("privacy: invalid key fragment")
 )
 
 // Envelope is a WebCrypto-compatible AES-256-GCM authenticated encryption envelope.

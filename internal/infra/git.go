@@ -6,7 +6,15 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
+)
+
+var (
+	urlUserinfoRe = regexp.MustCompile(`://[^/@\s]+@`)
+	extraHeaderRe = regexp.MustCompile(`(?i)http\.extraHeader=[^\r\n]*`)
+	authHeaderRe  = regexp.MustCompile(`(?i)authorization:\s*[^\r\n]*`)
+	bearerTokenRe = regexp.MustCompile(`(?i)\bbearer\s+\S+`)
 )
 
 // GitResult captures the output of a git subprocess invocation.
@@ -22,6 +30,11 @@ func GitBin() (string, error) {
 		return bin, nil
 	}
 	return exec.LookPath("git")
+}
+
+// RunGitWithEnv executes a git command in dir with optional extra environment variables.
+func RunGitWithEnv(ctx context.Context, dir string, extraEnv []string, args ...string) (*GitResult, error) {
+	return RunGit(ctx, dir, extraEnv, args...)
 }
 
 // RunGit executes a git command in dir with optional extra environment variables.
@@ -48,6 +61,7 @@ func RunGit(ctx context.Context, dir string, env []string, args ...string) (*Git
 	}
 	if err != nil {
 		safeArgs := sanitizeGitArgs(args)
+		res.Stderr = redactGitSecrets(res.Stderr)
 		if exitErr, ok := err.(*exec.ExitError); ok {
 			res.ExitCode = exitErr.ExitCode()
 			return res, fmt.Errorf("git %s failed (exit %d): %s", strings.Join(safeArgs, " "), res.ExitCode, strings.TrimSpace(res.Stderr))
@@ -57,15 +71,21 @@ func RunGit(ctx context.Context, dir string, env []string, args ...string) (*Git
 	return res, nil
 }
 
+func redactGitSecrets(s string) string {
+	if s == "" {
+		return s
+	}
+	s = extraHeaderRe.ReplaceAllString(s, "http.extraHeader=[REDACTED]")
+	s = authHeaderRe.ReplaceAllString(s, "Authorization: [REDACTED]")
+	s = bearerTokenRe.ReplaceAllString(s, "Bearer [REDACTED]")
+	s = urlUserinfoRe.ReplaceAllString(s, "://[REDACTED]@")
+	return s
+}
+
 func sanitizeGitArgs(args []string) []string {
 	out := make([]string, len(args))
 	for i, a := range args {
-		lower := strings.ToLower(a)
-		if strings.Contains(lower, "authorization:") || strings.Contains(lower, "bearer ") {
-			out[i] = "http.extraHeader=Authorization: [REDACTED]"
-		} else {
-			out[i] = a
-		}
+		out[i] = redactGitSecrets(a)
 	}
 	return out
 }

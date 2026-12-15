@@ -48,3 +48,13 @@ func TestExtractSnippetUnicode(t *testing.T) {
 		t.Fatalf("fallback snippet = %q, want <= 15 runes with trailing ellipsis", fallback)
 	}
 }
+
+func TestExtractSnippet_UnicodeCaseFoldingNoPanic(t *testing.T) {
+	// '\u0130' (İ) expands to 2 runes under strings.ToLower, which previously caused
+	// out-of-bounds panics when indexing into []rune(clean).
+	body := strings.Repeat("\u0130", 40) + " targetword"
+	got := ExtractSnippet(body, []string{"TARGETWORD"}, 15)
+	if !strings.Contains(got, "targetword") {
+		t.Fatalf("ExtractSnippet(Turkish I) = %q, expected to contain targetword", got)
+	}
+}

@@ -164,7 +164,7 @@ func inspectFile(path string) (adapter.SessionRef, bool) {
 	}
 	defer f.Close()
 
-	var id, cwd, preview string
+	var id, cwd, title, preview string
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	for n := 0; sc.Scan() && n < 40; n++ {
@@ -182,6 +182,7 @@ func inspectFile(path string) (adapter.SessionRef, bool) {
 			if payload != nil {
 				id = strVal(payload["id"])
 				cwd = strVal(payload["cwd"])
+				title = strVal(payload["title"])
 			}
 		case "event_msg":
 			if preview == "" && payload != nil && strVal(payload["type"]) == "user_message" {
@@ -202,6 +203,7 @@ func inspectFile(path string) (adapter.SessionRef, bool) {
 		Runtime:   RuntimeID,
 		Path:      path,
 		Cwd:       cwd,
+		Title:     title,
 		Preview:   truncateRunes(preview, 120),
 		UpdatedAt: info.ModTime().UTC().Format(time.RFC3339),
 		SizeBytes: info.Size(),
@@ -212,6 +214,20 @@ func (a *Adapter) Parse(raw []byte) (*adapter.Session, error) {
 	sess := &adapter.Session{
 		Runtime: RuntimeID,
 		Events:  []adapter.Event{},
+	}
+
+	toolNames := make(map[string]string)
+	seenUserResp := make(map[string]bool)
+	seenUserEvent := make(map[string]bool)
+	seenAsstResp := make(map[string]bool)
+	seenAsstEvent := make(map[string]bool)
+	resetUserDedup := func() {
+		clear(seenUserResp)
+		clear(seenUserEvent)
+	}
+	resetAsstDedup := func() {
+		clear(seenAsstResp)
+		clear(seenAsstEvent)
 	}
 
 	sc := bufio.NewScanner(bytes.NewReader(raw))
@@ -244,6 +260,9 @@ func (a *Adapter) Parse(raw []byte) (*adapter.Session, error) {
 				if m := strVal(payload["model"]); m != "" {
 					sess.Model = m
 				}
+				if t := strVal(payload["title"]); t != "" {
+					sess.Title = t
+				}
 			}
 
 		case "response_item":
@@ -257,8 +276,15 @@ func (a *Adapter) Parse(raw []byte) (*adapter.Session, error) {
 				if strings.TrimSpace(text) == "" {
 					continue
 				}
+				normText := strings.TrimSpace(text)
 				switch role {
 				case "user":
+					if seenUserEvent[normText] {
+						delete(seenUserEvent, normText)
+						continue
+					}
+					seenUserResp[normText] = true
+					resetAsstDedup()
 					sess.Events = append(sess.Events, adapter.Event{
 						Kind:      adapter.EventUserPrompt,
 						Text:      text,
@@ -266,6 +292,12 @@ func (a *Adapter) Parse(raw []byte) (*adapter.Session, error) {
 						Line:      linePtr,
 					})
 				case "assistant":
+					if seenAsstEvent[normText] {
+						delete(seenAsstEvent, normText)
+						continue
+					}
+					seenAsstResp[normText] = true
+					resetUserDedup()
 					sess.Events = append(sess.Events, adapter.Event{
 						Kind:      adapter.EventAssistantReply,
 						Text:      text,
@@ -274,7 +306,11 @@ func (a *Adapter) Parse(raw []byte) (*adapter.Session, error) {
 					})
 				}
 			case "function_call", "custom_tool_call":
+				resetUserDedup()
 				name := firstNonEmpty(strVal(payload["name"]), "unknown")
+				if callID := strVal(payload["call_id"]); callID != "" {
+					toolNames[callID] = name
+				}
 				args := firstNonEmpty(strVal(payload["arguments"]), strVal(payload["input"]))
 				kind := adapter.EventToolUse
 				if strings.EqualFold(name, "apply_patch") {
@@ -288,9 +324,14 @@ func (a *Adapter) Parse(raw []byte) (*adapter.Session, error) {
 					Line:      linePtr,
 				})
 			case "function_call_output", "custom_tool_call_output":
+				callID := strVal(payload["call_id"])
+				toolName := toolNames[callID]
+				if toolName == "" {
+					toolName = callID
+				}
 				sess.Events = append(sess.Events, adapter.Event{
 					Kind:      adapter.EventToolResult,
-					Tool:      strVal(payload["call_id"]),
+					Tool:      toolName,
 					Text:      strVal(payload["output"]),
 					Timestamp: ts,
 					Line:      linePtr,
@@ -304,6 +345,13 @@ func (a *Adapter) Parse(raw []byte) (*adapter.Session, error) {
 			switch strVal(payload["type"]) {
 			case "user_message":
 				if txt := firstNonEmpty(strVal(payload["message"]), strVal(payload["text"])); txt != "" {
+					normText := strings.TrimSpace(txt)
+					if seenUserResp[normText] {
+						delete(seenUserResp, normText)
+						continue
+					}
+					seenUserEvent[normText] = true
+					resetAsstDedup()
 					sess.Events = append(sess.Events, adapter.Event{
 						Kind:      adapter.EventUserPrompt,
 						Text:      txt,
@@ -313,6 +361,13 @@ func (a *Adapter) Parse(raw []byte) (*adapter.Session, error) {
 				}
 			case "agent_message":
 				if txt := firstNonEmpty(strVal(payload["message"]), strVal(payload["text"])); txt != "" {
+					normText := strings.TrimSpace(txt)
+					if seenAsstResp[normText] {
+						delete(seenAsstResp, normText)
+						continue
+					}
+					seenAsstEvent[normText] = true
+					resetUserDedup()
 					sess.Events = append(sess.Events, adapter.Event{
 						Kind:      adapter.EventAssistantReply,
 						Text:      txt,
@@ -321,7 +376,11 @@ func (a *Adapter) Parse(raw []byte) (*adapter.Session, error) {
 					})
 				}
 			case "function_call":
+				resetUserDedup()
 				name := firstNonEmpty(strVal(payload["name"]), "unknown")
+				if callID := strVal(payload["call_id"]); callID != "" {
+					toolNames[callID] = name
+				}
 				sess.Events = append(sess.Events, adapter.Event{
 					Kind:      adapter.EventToolUse,
 					Tool:      name,
@@ -330,14 +389,20 @@ func (a *Adapter) Parse(raw []byte) (*adapter.Session, error) {
 					Line:      linePtr,
 				})
 			case "function_call_output":
+				callID := strVal(payload["call_id"])
+				toolName := toolNames[callID]
+				if toolName == "" {
+					toolName = callID
+				}
 				sess.Events = append(sess.Events, adapter.Event{
 					Kind:      adapter.EventToolResult,
-					Tool:      strVal(payload["call_id"]),
+					Tool:      toolName,
 					Text:      strVal(payload["output"]),
 					Timestamp: ts,
 					Line:      linePtr,
 				})
 			case "patch_apply_end":
+				resetUserDedup()
 				sess.Events = append(sess.Events, adapter.Event{
 					Kind:      adapter.EventFileEdit,
 					Tool:      "apply_patch",
@@ -352,6 +417,8 @@ func (a *Adapter) Parse(raw []byte) (*adapter.Session, error) {
 					Line:      linePtr,
 				})
 			case "task_complete":
+				resetUserDedup()
+				resetAsstDedup()
 				sess.Events = append(sess.Events, adapter.Event{
 					Kind:      adapter.EventTurnEnd,
 					Timestamp: ts,
@@ -399,20 +466,46 @@ func (a *Adapter) Render(session *adapter.Session) ([]byte, error) {
 		return nil
 	}
 
+	metaPayload := map[string]any{
+		"id":         sessID,
+		"timestamp":  now,
+		"cwd":        session.Cwd,
+		"originator": "agit",
+	}
+	if session.Model != "" {
+		metaPayload["model"] = session.Model
+	}
+	if session.Title != "" {
+		metaPayload["title"] = session.Title
+	}
 	if err := writeLine(map[string]any{
 		"timestamp": now,
 		"type":      "session_meta",
-		"payload": map[string]any{
-			"id":        sessID,
-			"timestamp": now,
-			"cwd":       session.Cwd,
-			"originator": "agit",
-		},
+		"payload":   metaPayload,
 	}); err != nil {
 		return nil, err
 	}
 
-	var lastCallID string
+	type pendingCall struct {
+		id   string
+		tool string
+	}
+	var pendingCalls []pendingCall
+	popCallID := func(toolName string) string {
+		for idx, pc := range pendingCalls {
+			if toolName == "" || pc.tool == toolName {
+				pendingCalls = append(pendingCalls[:idx], pendingCalls[idx+1:]...)
+				return pc.id
+			}
+		}
+		if len(pendingCalls) > 0 {
+			id := pendingCalls[0].id
+			pendingCalls = pendingCalls[1:]
+			return id
+		}
+		return ""
+	}
+
 	for i, ev := range session.Events {
 		ts := ev.Timestamp
 		if ts == "" {
@@ -421,6 +514,9 @@ func (a *Adapter) Render(session *adapter.Session) ([]byte, error) {
 		var rec map[string]any
 		switch ev.Kind {
 		case adapter.EventUserPrompt, adapter.EventUserInterjection:
+			if ev.Kind == adapter.EventUserPrompt {
+				pendingCalls = nil
+			}
 			rec = map[string]any{
 				"timestamp": ts,
 				"type":      "response_item",
@@ -447,19 +543,21 @@ func (a *Adapter) Render(session *adapter.Session) ([]byte, error) {
 				},
 			}
 		case adapter.EventToolUse, adapter.EventFileEdit:
-			lastCallID = fmt.Sprintf("call_%06d", i+1)
+			callID := fmt.Sprintf("call_%06d", i+1)
+			toolName := firstNonEmpty(ev.Tool, "unknown")
+			pendingCalls = append(pendingCalls, pendingCall{id: callID, tool: toolName})
 			rec = map[string]any{
 				"timestamp": ts,
 				"type":      "response_item",
 				"payload": map[string]any{
 					"type":      "function_call",
-					"name":      firstNonEmpty(ev.Tool, "unknown"),
+					"name":      toolName,
 					"arguments": ev.Text,
-					"call_id":   lastCallID,
+					"call_id":   callID,
 				},
 			}
 		case adapter.EventToolResult:
-			cid := lastCallID
+			cid := popCallID(ev.Tool)
 			if cid == "" {
 				cid = fmt.Sprintf("call_%06d", i+1)
 			}
@@ -481,6 +579,7 @@ func (a *Adapter) Render(session *adapter.Session) ([]byte, error) {
 				},
 			}
 		case adapter.EventTurnEnd:
+			pendingCalls = nil
 			rec = map[string]any{
 				"timestamp": ts,
 				"type":      "event_msg",
@@ -520,7 +619,7 @@ func (a *Adapter) Install(session *adapter.Session, raw []byte, sourceRuntime st
 	}
 	now := time.Now().UTC()
 	dir := filepath.Join(root, now.Format("2006"), now.Format("01"), now.Format("02"))
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
 
@@ -555,7 +654,7 @@ func (a *Adapter) Install(session *adapter.Session, raw []byte, sourceRuntime st
 	}
 
 	outPath := filepath.Join(dir, fmt.Sprintf("rollout-%s-%s.jsonl", now.Format("2006-01-02T15-04-05"), sanitizeFilenameID(id)))
-	if err := os.WriteFile(outPath, data, 0o644); err != nil {
+	if err := os.WriteFile(outPath, data, 0o600); err != nil {
 		return nil, err
 	}
 	return &adapter.Installed{

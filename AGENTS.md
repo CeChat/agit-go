@@ -1,6 +1,6 @@
 # AGENTS.md — Multi-Agent Engineering Playbook & Repository Specification (`aggo`)
 
-> Authoritative engineering playbook and repository specification for AI coding agents (`omp` / `oh-my-pi`, Claude Code, Codex, OpenCode, Pi, Gemini CLI) and human contributors working **on** or **with** **aggo** (`v0.3.4`, `github.com/CeChat/agit-go`), the pure-Go implementation of Agent-Git.
+> Authoritative engineering playbook and repository specification for AI coding agents (`omp` / `oh-my-pi`, Claude Code, Codex, OpenCode, Pi, Gemini CLI) and human contributors working **on** or **with** **aggo** (`v0.3.5`, `github.com/CeChat/agit-go`), the pure-Go implementation of Agent-Git.
 >
 > Looking for the concise, task-oriented autonomous agent quick-start, workflow diagram, and fast package lookup table? Start with **[`agent.md`](agent.md)**.
 
@@ -16,10 +16,10 @@ go_version: "1.24+" # go.mod toolchain: 1.27.5
 direct_dependencies: 4 # google/uuid, gorilla/websocket, spf13/cobra, golang.org/x/term
 cgo_policy: "CGO_ENABLED=0" # strictly static, zero CGO, zero C-backed SQLite drivers
 entrypoint: cmd/aggo/main.go
-release_version: "v0.3.4" # release builds inject -X github.com/CeChat/agit-go/internal/commands.Version=<VERSION>
+release_version: "v0.3.5" # release builds inject -X github.com/CeChat/agit-go/internal/commands.Version=<VERSION>
 storage_layout: "v1" # Rust AgentGit byte-compatible; reads v1, Rust v0, and legacy Go
 packages_tested: 34
-whitebox_coverage_baseline: "90.9%+"
+whitebox_coverage_baseline: "~89%"
 runtimes_supported: 16
 first_class_runtime: omp # oh-my-pi v19.6.1 (incl. recursive multi-agent sub-sessions)
 mcp_protocol_version: "2025-03-26"
@@ -62,7 +62,7 @@ All **34 Go packages** and supporting files follow a strict, predictable layout:
 | `internal/domain/text` | Unicode-safe normalization, CJK-aware tokenization, rune truncation, and search snippet extraction. |
 | `internal/domain/transcript` | `WireEnvelope`, `CanonicalizeJSON` (`serde_json`/`ryu-rs` `1e-5` float parity), `ObjectHash`, `WrapLine`/`WrapLines`, and turn/range slicing. |
 | `internal/domain/turn` | Turn boundary splitting, deterministic SHA-256 turn hash chain, and turn-level diffing. |
-| `internal/domain/workspace` | Project directory `.agit` workspace binding resolution. |
+| `internal/domain/workspace` | Workspace-to-repository bindings stored in `$AGIT_HOME/workspaces.json` (locked via `workspaces.lock`). |
 | `internal/adapter/` | Unified Session IR (`types.go`: `Session`, `Event`, `Adapter`, `Capability`), thread-safe global registry (`registryMu`), and `ShellQuote`. |
 | `internal/adapter/all` | `RegisterAll()` wiring all 16 runtimes + `disambiguation_roundtrip_test.go`. |
 | `internal/adapter/omp` | First-class `omp` (`oh-my-pi` v19.6.1) adapter: 256B Title Slot, `activeLeafId`, recursive `DiscoverSubSessions`, `task` subagents, `FuzzOMPParse`. |
@@ -149,14 +149,14 @@ Every invariant below is enforced by white-box regression tests:
 
 ## 5. Testing, Fuzzing & Release Discipline
 
-Current quality baseline: **90.9%+ white-box statement coverage across 34 packages**, zero data races under `-race`.
+Current quality baseline: **~89% white-box statement coverage across 34 packages**, zero data races under `-race`.
 
 ### Essential `Makefile` & Go Commands
 
 | Task | Command |
 | :--- | :--- |
 | Static analysis (`go vet`) | `make vet` (`go vet ./...`) |
-| Full race-checked test suite | `make test-race` (`go test -race -count=1 ./...`) |
+| Full vet + race-checked test suite | `make test-race` (`go vet ./... && go test -race -count=1 ./...`) |
 | White-box coverage report (34 packages) | `make cover` |
 | Run all discovered fuzz targets (`FUZZTIME=5s`) | `make fuzz` |
 | Cross-runtime disambiguation & round-trip tests | `go test -race -count=1 -v ./internal/adapter/all/... ./internal/commands/... -run 'TestOMPPiSharedEnvDisambiguation\|TestOMPMultiAgentRichCrossRuntimeRoundTrip\|TestE2EMultiRuntimeRoundtrip'` |
@@ -176,9 +176,9 @@ Current quality baseline: **90.9%+ white-box statement coverage across 34 packag
 
 | Workflow / Job | Runner | Matrix / Targets | Verification Steps |
 | :--- | :--- | :--- | :--- |
-| `ci.yml` / `test` | `ubuntu-latest` | Go from `go.mod` | `go vet ./...` -> `go test -race -count=1 ./...` -> CLI (`--version`, `doctor`, `init`, `status`, `upgrade`, `rc capabilities`) & 8-tool MCP stdio contract smoke test |
-| `ci.yml` / `build` | `ubuntu-latest` | 5 static targets: `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `x86_64-apple-darwin`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc` | `CGO_ENABLED=0 go build -trimpath -ldflags="-s -w"` -> `file`/`objdump -T` arch & zero-`GLIBC_` check -> Docker/QEMU smoke test on `alpine:3`, `debian:11`, `ubuntu:24.04` |
-| `release.yml` / `source` -> `build` -> `release` | `ubuntu-latest` | Triggered on `v*` / `agit-v*` tags or `workflow_dispatch` (`build_only` supported) | Immutable commit & semver/prerelease resolution -> 5-target static build with `-X github.com/CeChat/agit-go/internal/commands.Version=<VERSION>` + arch/linkage + 3-distro container smoke test -> package `aggo-<VERSION>-<target>.tar.gz` (containing `aggo` / `aggo.exe`) + `SHA256SUMS` (5 lines) -> GitHub Release + `prerelease`/`make_latest` PATCH |
+| `ci.yml` / `test` | `ubuntu-latest` | Go from `go.mod` | `gofmt -l .` check -> `go mod verify` -> `go vet ./...` -> `go test -race -count=1 ./...` -> CLI (`--version`, `doctor`, `init`, `status`, `upgrade`, `rc capabilities`) & 8-tool MCP stdio contract smoke test |
+| `ci.yml` / `build` | `ubuntu-latest` | 5 static targets: `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `x86_64-apple-darwin`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc` | `CGO_ENABLED=0 go build -trimpath -ldflags="-s -w"` -> `file`/`objdump -T`/`readelf -d` arch, zero-`GLIBC_` (amd64), and zero-`NEEDED` (arm64) checks -> Docker/QEMU smoke test on `alpine:3`, `debian:11`, `ubuntu:24.04` |
+| `release.yml` / `source` -> `build` -> `release` | `ubuntu-latest` | Triggered on `v*` / `aggo-v*` tags or `workflow_dispatch` (`build_only` supported) | Immutable commit & semver/prerelease resolution -> 5-target static build with `-X github.com/CeChat/agit-go/internal/commands.Version=<VERSION>` + arch/linkage (`objdump -T` & `readelf -d`) + 3-distro container smoke test -> package `aggo-<VERSION>-<target>.tar.gz` (containing `aggo` / `aggo.exe`) + `SHA256SUMS` (5 lines) -> GitHub Release + `prerelease`/`make_latest` PATCH |
 
 ---
 
@@ -225,11 +225,11 @@ On failure (`ok: false`), `data` is omitted and `error` carries the diagnostic m
 | `agit_status` | List all adopted agent session links in the local `$AGIT_HOME/store`. | `{}` |
 | `agit_discover` | Discover native agent sessions on disk for a specific runtime (`omp`, `claude-code`, `codex`, `opencode`, `pi`, `gemini-cli`) or all runtimes. | `runtime` (optional string) |
 | `agit_log` | Show commit history for a saved session ref (`owner/repo@branch`). | `ref` (optional string), `limit` (optional int) |
-| `agit_show` | Retrieve normalized session IR, metadata, and Markdown summary for a saved session ref. | `ref` (optional string) |
-| `agit_search` | Search across local AgentGit repositories using structured query syntax (e.g. `runtime:omp keyword`). | `query` (string) |
-| `agit_context` | Generate a compact LLM-ready handoff context summary for a saved session ref. | `ref` (optional string) |
-| `agit_diff` | Compute a turn-level diff between a base ref and a target ref. | `base` (string), `target` (string) |
-| `agit_scan` | Scan a saved session ref (`owner/repo@branch`) for secrets and credentials. | `ref` (optional string) |
+| `agit_show` | Retrieve normalized session IR, metadata, and Markdown summary for a saved session ref. | `ref` (**required** string) |
+| `agit_search` | Search across local AgentGit repositories using structured query syntax (e.g. `runtime:omp keyword`). | `query` (**required** string), `limit` (optional int) |
+| `agit_context` | Generate a compact LLM-ready handoff context summary for a saved session ref. | `ref` (**required** string), `max_turns` (optional int), `redact` (optional bool) |
+| `agit_diff` | Compute a turn-level diff between a base ref and a target ref. | `base` (**required** string), `target` (**required** string) |
+| `agit_scan` | Scan a saved session ref (`owner/repo@branch`) for secrets and credentials. | `ref` (**required** string) |
 
 ---
 
@@ -297,7 +297,7 @@ On failure (`ok: false`), `data` is omitted and `error` carries the diagnostic m
 
 - **[`agent.md`](agent.md)** — AI Coding Agent Operating Manual (invariants, workflow diagram, fast package lookup, adapter checklist, MCP/`context`/`echo` contract)
 - **[`README.md`](README.md)** — Project overview, installer, live verification matrix, 16-runtime capability matrix, release contract
-- **[`CHANGELOG.md`](CHANGELOG.md)** — Full release history (`v0.3.0` through `v0.3.4`)
+- **[`CHANGELOG.md`](CHANGELOG.md)** — Full release history (`v0.3.0` through `v0.3.5`)
 - **[`docs/architecture.md`](docs/architecture.md)** — Layered architecture, Storage Layout v1, Hub token refresh, hash chain, IR & CI/Release pipelines
 - **[`docs/omp-guide.md`](docs/omp-guide.md)** — First-class `omp` (`oh-my-pi` v19.6.1) integration, multi-agent sub-sessions, hooks, and RC supervision
 - **[`docs/commands.md`](docs/commands.md)** — Complete CLI command reference, flags, exit codes, and JSON output examples

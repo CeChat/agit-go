@@ -394,3 +394,41 @@ func TestPolicy_ModeResolutionAndEndToEndFlow(t *testing.T) {
 		t.Fatalf("DecryptEnvelope() = (%q, %v), want %q", string(opened), err, clean)
 	}
 }
+
+func TestPolicy_FailClosedModeForRepoAndUnknownSeverity(t *testing.T) {
+	p := Policy{
+		Global: ModePublic,
+		Repos: map[string]Mode{
+			"alice/invalid": Mode("bogus"),
+			"alice/empty":   Mode(""),
+			"alice/private": ModePrivate,
+		},
+	}
+
+	if got := p.ModeForRepo("alice/invalid"); got != ModeStrict {
+		t.Errorf("ModeForRepo(invalid) = %q, want %q", got, ModeStrict)
+	}
+	if got := p.ModeForRepo("alice/empty"); got != ModeStrict {
+		t.Errorf("ModeForRepo(empty) = %q, want %q", got, ModeStrict)
+	}
+	if got := p.ModeForRepo("alice/private"); got != ModePrivate {
+		t.Errorf("ModeForRepo(private) = %q, want %q", got, ModePrivate)
+	}
+	if got := p.ModeForRepo("alice/unlisted"); got != ModePublic {
+		t.Errorf("ModeForRepo(unlisted) = %q, want %q", got, ModePublic)
+	}
+
+	for _, sev := range []secrets.Severity{"", secrets.Severity("unknown"), secrets.Severity("INFO")} {
+		dec := Evaluate([]secrets.Finding{{RuleID: "test", Severity: sev}}, ModePrivate)
+		if dec.Allowed || dec.Action != ActionBlock {
+			t.Errorf("Evaluate(ModePrivate, severity=%q) = {Allowed:%v Action:%q}, want fail-closed block", sev, dec.Allowed, dec.Action)
+		}
+	}
+
+	for _, sev := range []secrets.Severity{secrets.SeverityLow, secrets.SeverityMedium} {
+		dec := Evaluate([]secrets.Finding{{RuleID: "test", Severity: sev}}, ModePrivate)
+		if !dec.Allowed || dec.Action != ActionAllow {
+			t.Errorf("Evaluate(ModePrivate, severity=%q) = {Allowed:%v Action:%q}, want allow", sev, dec.Allowed, dec.Action)
+		}
+	}
+}

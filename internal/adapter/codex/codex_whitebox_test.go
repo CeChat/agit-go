@@ -1,6 +1,7 @@
 package codex
 
 import (
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
@@ -214,5 +215,87 @@ func TestCodexRenderRecordClassLocateAndInstallSafety(t *testing.T) {
 	}
 	if _, err := a.Locate("nonexistent"); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("expected ErrNotExist, got %v", err)
+	}
+}
+
+func TestCodexParallelToolCallsDedupAndMetadataRender(t *testing.T) {
+	codexHome := t.TempDir()
+	t.Setenv("CODEX_HOME", codexHome)
+	a := New()
+
+	// Both response_item and event_msg in same turn (both orders) + parallel tool calls + second turn repeat.
+	jsonl := strings.Join([]string{
+		`{"timestamp":"2026-12-14T10:00:00Z","type":"session_meta","payload":{"id":"cx-par","cwd":"/repo","model":"gpt-5-codex","title":"Codex Audit"}}`,
+		`{"timestamp":"2026-12-14T10:00:01Z","type":"event_msg","payload":{"type":"user_message","message":"run checks"}}`,
+		`{"timestamp":"2026-12-14T10:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"run checks"}]}}`,
+		`{"timestamp":"2026-12-14T10:00:02Z","type":"response_item","payload":{"type":"function_call","name":"shell","arguments":"{\"cmd\":\"go test\"}","call_id":"call_a"}}`,
+		`{"timestamp":"2026-12-14T10:00:02Z","type":"response_item","payload":{"type":"function_call","name":"read_file","arguments":"{\"path\":\"main.go\"}","call_id":"call_b"}}`,
+		`{"timestamp":"2026-12-14T10:00:03Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_a","output":"ok"}}`,
+		`{"timestamp":"2026-12-14T10:00:03Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_b","output":"package main"}}`,
+		`{"timestamp":"2026-12-14T10:00:04Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"all green"}]}}`,
+		`{"timestamp":"2026-12-14T10:00:04Z","type":"event_msg","payload":{"type":"agent_message","message":"all green"}}`,
+		`{"timestamp":"2026-12-14T10:00:05Z","type":"event_msg","payload":{"type":"task_complete"}}`,
+		`{"timestamp":"2026-12-14T10:00:06Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"run checks"}]}}`,
+		`{"timestamp":"2026-12-14T10:00:06Z","type":"event_msg","payload":{"type":"user_message","message":"run checks"}}`,
+	}, "\n") + "\n"
+
+	sess, err := a.Parse([]byte(jsonl))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if sess.Title != "Codex Audit" || sess.Model != "gpt-5-codex" {
+		t.Fatalf("metadata mismatch: %+v", sess)
+	}
+	// Expected: user("run checks"), tool_use(shell), tool_use(read_file), tool_res(shell), tool_res(read_file), asst("all green"), turn_end, user("run checks") = 8 events
+	if len(sess.Events) != 8 {
+		t.Fatalf("events = %d, want 8: %+v", len(sess.Events), sess.Events)
+	}
+	if sess.Events[3].Kind != adapter.EventToolResult || sess.Events[3].Tool != "shell" {
+		t.Fatalf("event[3] = %+v, want Tool=shell", sess.Events[3])
+	}
+	if sess.Events[4].Kind != adapter.EventToolResult || sess.Events[4].Tool != "read_file" {
+		t.Fatalf("event[4] = %+v, want Tool=read_file", sess.Events[4])
+	}
+
+	// Render preserves Title/Model and pairs parallel tool calls FIFO.
+	rendered, err := a.Render(sess)
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	var callIDs, outIDs []string
+	for _, line := range strings.Split(strings.TrimSpace(string(rendered)), "\n") {
+		var rec map[string]any
+		if json.Unmarshal([]byte(line), &rec) != nil || strVal(rec["type"]) != "response_item" {
+			continue
+		}
+		pl, _ := rec["payload"].(map[string]any)
+		switch strVal(pl["type"]) {
+		case "function_call":
+			callIDs = append(callIDs, strVal(pl["call_id"]))
+		case "function_call_output":
+			outIDs = append(outIDs, strVal(pl["call_id"]))
+		}
+	}
+	if len(callIDs) != 2 || len(outIDs) != 2 || callIDs[0] == callIDs[1] || outIDs[0] != callIDs[0] || outIDs[1] != callIDs[1] {
+		t.Fatalf("FIFO call_id mismatch: callIDs=%v outIDs=%v", callIDs, outIDs)
+	}
+
+	reparsed, err := a.Parse(rendered)
+	if err != nil {
+		t.Fatalf("re-Parse: %v", err)
+	}
+	if reparsed.Title != "Codex Audit" || reparsed.Model != "gpt-5-codex" {
+		t.Fatalf("Title/Model lost on roundtrip: %+v", reparsed)
+	}
+
+	inst, err := a.Install(sess, nil, "other", "/repo")
+	if err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	if st, err := os.Stat(filepath.Dir(inst.Path)); err != nil || st.Mode().Perm() != 0o700 {
+		t.Fatalf("dir perm = %v (err=%v), want 0700", st.Mode().Perm(), err)
+	}
+	if st, err := os.Stat(inst.Path); err != nil || st.Mode().Perm() != 0o600 {
+		t.Fatalf("file perm = %v (err=%v), want 0600", st.Mode().Perm(), err)
 	}
 }

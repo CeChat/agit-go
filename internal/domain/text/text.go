@@ -71,16 +71,15 @@ func ExtractSnippet(body string, terms []string, maxRunes int) string {
 		return clean
 	}
 
-	lowerRunes := []rune(strings.ToLower(clean))
 	matchIdx := -1
 	matchLen := 0
 	for _, rawTerm := range terms {
-		term := strings.TrimSpace(strings.ToLower(rawTerm))
+		term := strings.TrimSpace(rawTerm)
 		if term == "" {
 			continue
 		}
 		termRunes := []rune(term)
-		idx := indexRunes(lowerRunes, termRunes)
+		idx := indexRunes(runes, termRunes)
 		if idx >= 0 && (matchIdx == -1 || idx < matchIdx) {
 			matchIdx = idx
 			matchLen = len(termRunes)
@@ -153,7 +152,7 @@ func indexRunes(haystack, needle []rune) int {
 	for i := 0; i <= limit; i++ {
 		matched := true
 		for j := range needle {
-			if haystack[i+j] != needle[j] {
+			if unicode.ToLower(haystack[i+j]) != unicode.ToLower(needle[j]) {
 				matched = false
 				break
 			}

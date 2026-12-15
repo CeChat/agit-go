@@ -27,6 +27,14 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Go fmt check
+        run: |
+          OUT="$(gofmt -l .)"
+          test -z "$OUT" || { echo "::error::Unformatted Go files:"; echo "$OUT"; exit 1; }
+
+      - name: Go mod verify
+        run: go mod verify
+
       - name: Go vet
         run: go vet ./...
 
@@ -139,6 +147,7 @@ jobs:
             aarch64-unknown-linux-musl)
               echo "$DESC" | grep -q 'aarch64'
               echo "$DESC" | grep -qE 'static-pie linked|statically linked'
+              ! (readelf -d "$BIN" 2>/dev/null | grep -q NEEDED) || { echo "::error::Dynamic NEEDED entries in static Linux arm64 binary"; exit 1; }
               ;;
             x86_64-apple-darwin)
               echo "$DESC" | grep -q 'x86_64'

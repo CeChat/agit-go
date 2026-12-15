@@ -184,11 +184,11 @@ func addInspectCommands(root *cobra.Command, app *App) {
 				return err
 			}
 			type hit struct {
-				Owner   string `json:"owner"`
-				Repo    string `json:"repo"`
-				Branch  string `json:"branch"`
-				Runtime string `json:"runtime"`
-				Title   string `json:"title"`
+				Owner   string  `json:"owner"`
+				Repo    string  `json:"repo"`
+				Branch  string  `json:"branch"`
+				Runtime string  `json:"runtime"`
+				Title   string  `json:"title"`
 				Score   float64 `json:"score"`
 			}
 			var hits []hit

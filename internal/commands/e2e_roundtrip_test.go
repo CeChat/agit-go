@@ -340,7 +340,13 @@ func TestE2EMultiRuntimeRoundtrip(t *testing.T) {
 	if !errors.As(err, &catErr) || catErr.Code != exitcode.Policy {
 		t.Fatalf("expected exitcode.Policy (7), got err=%v", err)
 	}
-	scanEnv := decodeCLIEnvelope(t, out, "scan")
+	var scanEnv cliEnvelope
+	if err := json.Unmarshal([]byte(out), &scanEnv); err != nil {
+		t.Fatalf("invalid scan JSON envelope: %v\nraw:\n%s", err, out)
+	}
+	if scanEnv.Command != "scan" || scanEnv.OK || scanEnv.ExitCode != exitcode.Policy.Int() {
+		t.Fatalf("expected policy error envelope for scan, got: %+v", scanEnv)
+	}
 	var scanData struct {
 		Count    int `json:"count"`
 		Findings []struct {

@@ -458,9 +458,10 @@ func TestDaemonHTTPAndWebSocketRPC(t *testing.T) {
 		t.Fatal("expected IsRunning() == true")
 	}
 	st, err := ReadDaemonState()
-	if err != nil || st.Addr != d.Addr() || st.PID <= 0 {
+	if err != nil || st.Addr != d.Addr() || st.PID <= 0 || st.AuthToken == "" || st.AuthToken != d.AuthToken() {
 		t.Fatalf("unexpected daemon state: st=%+v err=%v", st, err)
 	}
+	authHeader := "Bearer " + st.AuthToken
 
 	baseHTTP := "http://" + d.Addr()
 
@@ -499,8 +500,50 @@ func TestDaemonHTTPAndWebSocketRPC(t *testing.T) {
 		t.Fatalf("expected 405 on GET /rpc, got %d", badRPCMethod.StatusCode)
 	}
 
-	// Malformed JSON on POST /rpc -> 400 and -32700.
-	badJSONResp, err := http.Post(baseHTTP+"/rpc", "application/json", strings.NewReader("{bad json"))
+	// Unauthenticated POST /rpc -> 401.
+	unauthResp, err := http.Post(baseHTTP+"/rpc", "application/json", strings.NewReader(`{"type":"request","id":"u","method":"health"}`))
+	if err != nil {
+		t.Fatalf("unauthenticated POST /rpc failed: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, unauthResp.Body)
+	_ = unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on unauthenticated POST /rpc, got %d", unauthResp.StatusCode)
+	}
+
+	// Wrong Content-Type on authenticated POST /rpc -> 415.
+	badCTReq, _ := http.NewRequest(http.MethodPost, baseHTTP+"/rpc", strings.NewReader(`{}`))
+	badCTReq.Header.Set("Authorization", authHeader)
+	badCTReq.Header.Set("Content-Type", "text/plain")
+	badCTResp, err := http.DefaultClient.Do(badCTReq)
+	if err != nil {
+		t.Fatalf("bad Content-Type POST /rpc failed: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, badCTResp.Body)
+	_ = badCTResp.Body.Close()
+	if badCTResp.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 on text/plain POST /rpc, got %d", badCTResp.StatusCode)
+	}
+
+	// Oversized POST /rpc body (> 2 MiB) -> 413.
+	bigReq, _ := http.NewRequest(http.MethodPost, baseHTTP+"/rpc", strings.NewReader(`{"type":"request","id":"big","method":"health","params":"`+strings.Repeat("a", maxRPCBodyBytes+64)+`"}`))
+	bigReq.Header.Set("Authorization", authHeader)
+	bigReq.Header.Set("Content-Type", "application/json")
+	bigResp, err := http.DefaultClient.Do(bigReq)
+	if err != nil {
+		t.Fatalf("oversized POST /rpc failed: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, bigResp.Body)
+	_ = bigResp.Body.Close()
+	if bigResp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 on oversized POST /rpc, got %d", bigResp.StatusCode)
+	}
+
+	// Malformed JSON on authenticated POST /rpc -> 400 and -32700.
+	badJSONReq, _ := http.NewRequest(http.MethodPost, baseHTTP+"/rpc", strings.NewReader("{bad json"))
+	badJSONReq.Header.Set("Authorization", authHeader)
+	badJSONReq.Header.Set("Content-Type", "application/json")
+	badJSONResp, err := http.DefaultClient.Do(badJSONReq)
 	if err != nil {
 		t.Fatalf("POST /rpc bad json failed: %v", err)
 	}
@@ -538,7 +581,10 @@ func TestDaemonHTTPAndWebSocketRPC(t *testing.T) {
 			Params: rawParams,
 		}
 		body, _ := json.Marshal(frame)
-		r, err := http.Post(baseHTTP+"/rpc", "application/json", bytes.NewReader(body))
+		httpReq, _ := http.NewRequest(http.MethodPost, baseHTTP+"/rpc", bytes.NewReader(body))
+		httpReq.Header.Set("Authorization", authHeader)
+		httpReq.Header.Set("Content-Type", "application/json")
+		r, err := http.DefaultClient.Do(httpReq)
 		if err != nil {
 			t.Fatalf("POST /rpc %s failed: %v", method, err)
 		}
@@ -559,19 +605,49 @@ func TestDaemonHTTPAndWebSocketRPC(t *testing.T) {
 		t.Fatalf("unexpected capabilities result: %v len=%d", err, len(caps))
 	}
 
-	// Non-owner guard refusal over /rpc
-	permErrResp := rpcCall("session.set_permission", map[string]any{
+	// Non-owner principal cannot spoof is_owner=true in JSON params.
+	nonOwnerParams, _ := json.Marshal(map[string]any{
 		"session_id":      sess.SessionID,
 		"permission_mode": protocol.PermissionBypass,
-		"is_owner":        false,
+		"is_owner":        true,
 	})
+	permErrResp := d.dispatchRPC(ctx, protocol.Frame{
+		Type:   "request",
+		ID:     "req-non-owner",
+		Method: "session.set_permission",
+		Params: nonOwnerParams,
+	}, false)
 	if permErrResp.Error == nil || permErrResp.Error.Code != -32003 {
-		t.Fatalf("expected -32003 owner error over /rpc, got %+v", permErrResp)
+		t.Fatalf("expected -32003 owner error for non-owner principal, got %+v", permErrResp)
 	}
 
-	// Connect over /ws, test missing session subscribe (-32004), then subscribe to real session.
+	// Authenticated owner over /rpc derives isOwner=true server-side.
+	ownerPermResp := rpcCall("session.set_permission", map[string]any{
+		"session_id":      sess.SessionID,
+		"permission_mode": protocol.PermissionPlan,
+	})
+	if ownerPermResp.Error != nil {
+		t.Fatalf("expected owner set_permission over /rpc to succeed, got %+v", ownerPermResp.Error)
+	}
+
+	// Unauthenticated /ws -> rejected with 401.
 	wsURL := "ws://" + d.Addr() + "/ws"
-	wsConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if _, wsResp, err := websocket.DefaultDialer.Dial(wsURL, nil); err == nil || (wsResp != nil && wsResp.StatusCode != http.StatusUnauthorized) {
+		t.Fatalf("expected 401 for unauthenticated /ws dial, got err=%v resp=%v", err, wsResp)
+	}
+
+	// Cross-site Origin header on /ws -> rejected with 403 (CSWSH protection).
+	originHeaders := http.Header{
+		"Authorization": []string{authHeader},
+		"Origin":        []string{"https://evil.example"},
+	}
+	if _, wsResp, err := websocket.DefaultDialer.Dial(wsURL, originHeaders); err == nil || (wsResp != nil && wsResp.StatusCode != http.StatusForbidden) {
+		t.Fatalf("expected 403 for non-empty Origin on /ws, got err=%v resp=%v", err, wsResp)
+	}
+
+	// Connect over /ws with Bearer header, test missing session subscribe (-32004), then subscribe to real session.
+	wsHeaders := http.Header{"Authorization": []string{authHeader}}
+	wsConn, _, err := websocket.DefaultDialer.Dial(wsURL, wsHeaders)
 	if err != nil {
 		t.Fatalf("ws dial failed: %v", err)
 	}
@@ -706,7 +782,7 @@ func TestDispatchRPCTable(t *testing.T) {
 				ID:     "id-" + tc.name,
 				Method: tc.method,
 				Params: json.RawMessage(tc.params),
-			})
+			}, true)
 			if tc.wantCode == 0 {
 				if resp.Error != nil {
 					t.Fatalf("expected success, got error: %+v", resp.Error)
@@ -857,5 +933,66 @@ func TestProxyWStoTCPAndTunnelHelpers(t *testing.T) {
 		if got := isNormalRelayClose(tc.err); got != tc.want {
 			t.Errorf("isNormalRelayClose(%s) = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestSupervisorStartSessionConcurrentTOCTOU(t *testing.T) {
+	sup := NewSupervisor()
+	defer sup.StopAll()
+
+	var (
+		wg        sync.WaitGroup
+		mu        sync.Mutex
+		successes int
+		dups      int
+	)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := sup.StartSession(context.Background(), StartSessionOptions{
+				SessionID:       "same-race-id",
+				Runtime:         "omp",
+				CommandOverride: echoHarnessSpec(),
+			})
+			mu.Lock()
+			defer mu.Unlock()
+			if err == nil {
+				successes++
+			} else if strings.Contains(err.Error(), "already exists") {
+				dups++
+			} else {
+				t.Errorf("unexpected error: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if successes != 1 || dups != 7 {
+		t.Fatalf("expected 1 success and 7 duplicate errors, got successes=%d dups=%d", successes, dups)
+	}
+}
+
+func TestDaemonWSQueryTokenFallback(t *testing.T) {
+	t.Setenv("AGIT_HOME", t.TempDir())
+	d := NewDaemon(nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := d.Start(ctx, "127.0.0.1:0"); err != nil {
+		t.Fatalf("Daemon.Start: %v", err)
+	}
+	defer d.Stop()
+
+	wsURL := "ws://" + d.Addr() + "/ws?token=" + d.AuthToken()
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("ws dial with query token failed: %v", err)
+	}
+	defer conn.Close()
+	if err := conn.WriteJSON(protocol.Frame{Type: "request", ID: "q1", Method: "health"}); err != nil {
+		t.Fatalf("ws write: %v", err)
+	}
+	var resp protocol.Frame
+	if err := conn.ReadJSON(&resp); err != nil || resp.Error != nil {
+		t.Fatalf("ws read health: resp=%+v err=%v", resp, err)
 	}
 }

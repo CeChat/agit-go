@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/CeChat/agit-go/internal/adapter"
+	"github.com/CeChat/agit-go/internal/domain/secrets"
 )
 
 func TestRedactText_AllCategories(t *testing.T) {
@@ -139,7 +140,7 @@ func TestRedactSession_DeepCopyAndCounts(t *testing.T) {
 	if orig.Cwd != "/home/alice/work/agit-go" {
 		t.Errorf("original Cwd mutated: %q", orig.Cwd)
 	}
-	if !strings.Contains(orig.Events[0].Text, "sk-" + "ant-api03-") {
+	if !strings.Contains(orig.Events[0].Text, "sk-"+"ant-api03-") {
 		t.Errorf("original Event.Text mutated: %q", orig.Events[0].Text)
 	}
 	if orig.Events[0].Paths[0] != "/home/alice/work/agit-go/config.go" {
@@ -196,4 +197,50 @@ func TestRedactorConcurrentSafety(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestRedactText_FullAndTruncatedPEM(t *testing.T) {
+	r := New(Options{RedactSecrets: true})
+	sc := secrets.Default()
+
+	fullPEM := strings.Join([]string{
+		"Header line",
+		"-----BEGIN RSA PRIVATE KEY-----",
+		"MIIEowIBAAKCAQEAn9k3x8AbCdEfGhIjKlMnOpQrStUvWxYz",
+		"0123456789+/ABCDEFGHIJKLMNOPQRST==",
+		"-----END RSA PRIVATE KEY-----",
+		"Footer line",
+	}, "\n")
+
+	got, count := r.RedactText(fullPEM)
+	if count != 1 {
+		t.Fatalf("full PEM redaction count = %d, want 1\noutput:\n%s", count, got)
+	}
+	wantFull := "Header line\n[REDACTED:private_key_pem]\nFooter line"
+	if got != wantFull {
+		t.Fatalf("full PEM redacted = %q, want %q", got, wantFull)
+	}
+	if rescan := sc.ScanText(got); len(rescan) != 0 {
+		t.Fatalf("redacted full PEM still has findings: %+v", rescan)
+	}
+
+	truncPEM := strings.Join([]string{
+		"Before",
+		"-----BEGIN OPENSSH PRIVATE KEY-----",
+		"b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAAB",
+		"AAAAMwAAAAtzc2gtZWQyNTUxOQAAACB1234567890abcdef==",
+		"After prose line",
+	}, "\n")
+
+	gotTrunc, countTrunc := r.RedactText(truncPEM)
+	if countTrunc != 1 {
+		t.Fatalf("truncated PEM redaction count = %d, want 1\noutput:\n%s", countTrunc, gotTrunc)
+	}
+	wantTrunc := "Before\n[REDACTED:private_key_pem]\nAfter prose line"
+	if gotTrunc != wantTrunc {
+		t.Fatalf("truncated PEM redacted = %q, want %q", gotTrunc, wantTrunc)
+	}
+	if rescan := sc.ScanText(gotTrunc); len(rescan) != 0 {
+		t.Fatalf("redacted truncated PEM still has findings: %+v", rescan)
+	}
 }

@@ -2,9 +2,11 @@ package infra
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -293,5 +295,81 @@ func TestRunGitVersionAndEdgeCases(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	if _, err := RunGit(context.Background(), "", nil, "status"); err == nil || !strings.Contains(err.Error(), "git not found in PATH") {
 		t.Fatalf("expected git not found in PATH error, got %v", err)
+	}
+}
+
+func TestRepoDirTraversalAndControlCharHardening(t *testing.T) {
+	t.Setenv("AGIT_HOME", t.TempDir())
+	bad := [][2]string{
+		{".", "repo"},
+		{"..", "repo"},
+		{"owner", "."},
+		{"owner", ".."},
+		{"-owner", "repo"},
+		{"owner", "-repo"},
+		{"a/b", "repo"},
+		{"owner", "a\\b"},
+		{"own\x00er", "repo"},
+		{"owner", "re\npo"},
+		{"owner", "re\x7fpo"},
+	}
+	for _, tc := range bad {
+		if _, err := RepoDir(tc[0], tc[1]); err == nil {
+			t.Errorf("RepoDir(%q, %q) = nil, want error", tc[0], tc[1])
+		}
+	}
+}
+
+func TestRunGitWithEnvAndSecretRedaction(t *testing.T) {
+	tmp := t.TempDir()
+	fakeGit := filepath.Join(tmp, "fake-git.sh")
+	script := "#!/bin/sh\nprintf 'fatal: unable to access https://alice:supersecret@hub.example/repo.git with http.extraHeader=Authorization: Bearer tok_stderr_999\n' >&2\nexit 128\n"
+	if err := os.WriteFile(fakeGit, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AGIT_GIT_BIN", fakeGit)
+
+	res, err := RunGitWithEnv(
+		context.Background(),
+		"",
+		[]string{"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=http.extraHeader", "GIT_CONFIG_VALUE_0=Authorization: Bearer env_tok_123"},
+		"-c", "http.extraHeader=Authorization: Bearer argv_tok_456",
+		"clone", "https://bob:pass123@hub.example/repo.git",
+	)
+	if err == nil {
+		t.Fatal("expected error from fake git")
+	}
+	for _, leaked := range []string{"supersecret", "tok_stderr_999", "argv_tok_456", "pass123"} {
+		if strings.Contains(err.Error(), leaked) {
+			t.Errorf("error leaked %q: %s", leaked, err.Error())
+		}
+		if res != nil && strings.Contains(res.Stderr, leaked) {
+			t.Errorf("res.Stderr leaked %q: %s", leaked, res.Stderr)
+		}
+	}
+}
+
+func TestConcurrentCredentialLocking(t *testing.T) {
+	t.Setenv("AGIT_HOME", t.TempDir())
+	t.Setenv("AGIT_TOKEN", "")
+
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			hub := fmt.Sprintf("https://hub-%d.example", idx)
+			if err := SaveCredential(&Credential{Hub: hub, AccessToken: "tok", Username: "u"}); err != nil {
+				t.Errorf("SaveCredential(%d): %v", idx, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	store, err := LoadCredentials()
+	if err != nil {
+		t.Fatalf("LoadCredentials: %v", err)
+	}
+	if len(store.Hubs) != 6 {
+		t.Fatalf("expected 6 concurrently saved hubs, got %d", len(store.Hubs))
 	}
 }

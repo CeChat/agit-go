@@ -136,24 +136,27 @@ func Evaluate(findings []secrets.Finding, mode Mode) Decision {
 		}
 
 	case ModePrivate:
-		var critical []secrets.Finding
+		var blocked []secrets.Finding
 		var high []secrets.Finding
 		for _, f := range copied {
 			switch f.Severity {
-			case secrets.SeverityCritical:
-				critical = append(critical, f)
+			case secrets.SeverityLow, secrets.SeverityMedium:
+				// Explicitly allowed under envelope encryption.
 			case secrets.SeverityHigh:
 				high = append(high, f)
+			default:
+				// SeverityCritical or any unknown/empty severity fails closed.
+				blocked = append(blocked, f)
 			}
 		}
-		if len(critical) > 0 {
+		if len(blocked) > 0 {
 			return Decision{
 				Allowed:  false,
 				Action:   ActionBlock,
 				Mode:     mode,
-				Reason:   fmt.Sprintf("private mode blocks publication: %d critical secret finding(s) detected", len(critical)),
+				Reason:   fmt.Sprintf("private mode blocks publication: %d critical/unknown-severity secret finding(s) detected", len(blocked)),
 				Findings: copied,
-				Blocked:  critical,
+				Blocked:  blocked,
 			}
 		}
 		if len(high) > 0 {
@@ -196,8 +199,11 @@ type Policy struct {
 // Per-repo overrides take precedence over Global; invalid/unset modes fail closed to ModeStrict.
 func (p Policy) ModeForRepo(repo string) Mode {
 	if repo != "" && p.Repos != nil {
-		if m, ok := p.Repos[repo]; ok && m.Valid() {
-			return m
+		if m, ok := p.Repos[repo]; ok {
+			if m.Valid() {
+				return m
+			}
+			return ModeStrict
 		}
 	}
 	if p.Global.Valid() {

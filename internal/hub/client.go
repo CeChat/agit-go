@@ -18,8 +18,9 @@ import (
 )
 
 const (
-	defaultHTTPTimeout = 30 * time.Second
-	maxErrorBodyBytes  = 64 * 1024
+	defaultHTTPTimeout     = 30 * time.Second
+	maxErrorBodyBytes      = 64 * 1024
+	refreshFileLockTimeout = 10 * time.Second
 )
 
 // Client communicates with an AgentGit Hub over HTTP and authenticated Git.
@@ -78,23 +79,26 @@ func (c *Client) BaseURL() string {
 	return c.baseURL
 }
 
-// Credential returns the active credential attached to this client, if any.
-func (c *Client) Credential() *infra.Credential {
-	if c.cred == nil {
+func cloneCredential(cred *infra.Credential) *infra.Credential {
+	if cred == nil {
 		return nil
 	}
-	cp := *c.cred
+	cp := *cred
 	return &cp
+}
+
+// Credential returns the active credential attached to this client, if any.
+func (c *Client) Credential() *infra.Credential {
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+	return cloneCredential(c.cred)
 }
 
 // SetCredential attaches or replaces the credential used for Hub requests and Git operations.
 func (c *Client) SetCredential(cred *infra.Credential) {
-	if cred == nil {
-		c.cred = nil
-		return
-	}
-	cp := *cred
-	c.cred = &cp
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+	c.cred = cloneCredential(cred)
 }
 
 // SetHTTPClient replaces the underlying http.Client (primarily for custom transports or tests).
@@ -116,7 +120,8 @@ const refreshLeeway = 60 * time.Second
 // EnsureFreshToken proactively refreshes the access token when it is expired or
 // within refreshLeeway of expiring and a refresh token is present.
 func (c *Client) EnsureFreshToken(ctx context.Context) error {
-	if c.cred == nil || !c.cred.NeedsRefresh(time.Now().UTC(), refreshLeeway) {
+	cred := c.Credential()
+	if cred == nil || !cred.NeedsRefresh(time.Now().UTC(), refreshLeeway) {
 		return nil
 	}
 	_, err := c.RefreshAccessToken(ctx)
@@ -132,6 +137,17 @@ func (c *Client) RefreshAccessToken(ctx context.Context) (*infra.Credential, err
 	if c.cred == nil || strings.TrimSpace(c.cred.RefreshToken) == "" {
 		return nil, errors.New("no refresh token available")
 	}
+
+	lockPath, err := infra.CredentialsLockPath()
+	if err != nil {
+		return nil, fmt.Errorf("resolve credentials lock path: %w", err)
+	}
+	lock, err := infra.AcquireFileLock(lockPath, refreshFileLockTimeout)
+	if err != nil {
+		return nil, fmt.Errorf("acquire credentials lock: %w", err)
+	}
+	defer func() { _ = lock.Release() }()
+
 	oldAccess := strings.TrimSpace(c.cred.AccessToken)
 	oldRefresh := strings.TrimSpace(c.cred.RefreshToken)
 
@@ -141,9 +157,8 @@ func (c *Client) RefreshAccessToken(ctx context.Context) (*infra.Credential, err
 		diskAccess := strings.TrimSpace(diskCred.AccessToken)
 		diskRefresh := strings.TrimSpace(diskCred.RefreshToken)
 		if diskAccess != "" && (diskAccess != oldAccess || (diskRefresh != "" && diskRefresh != oldRefresh)) && !diskCred.NeedsRefresh(time.Now().UTC(), refreshLeeway) {
-			cp := *diskCred
-			c.cred = &cp
-			return c.Credential(), nil
+			c.cred = cloneCredential(diskCred)
+			return cloneCredential(c.cred), nil
 		}
 	}
 
@@ -210,18 +225,30 @@ func (c *Client) RefreshAccessToken(ctx context.Context) (*infra.Credential, err
 	}
 	c.cred = fresh
 	// Persist rotated token pair to disk so future invocations inherit it.
-	_ = infra.SaveCredential(fresh)
-	return c.Credential(), nil
+	if err := infra.SaveCredentialUnlocked(fresh); err != nil {
+		return cloneCredential(c.cred), fmt.Errorf("save refreshed credential: %w", err)
+	}
+	return cloneCredential(c.cred), nil
 }
 
 func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, respOut any, useAuth bool) (int, []byte, error) {
-	if useAuth && c.cred != nil && c.cred.NeedsRefresh(time.Now().UTC(), refreshLeeway) {
-		_, _ = c.RefreshAccessToken(ctx)
+	var failedProactiveToken string
+	if useAuth {
+		if cred := c.Credential(); cred != nil && cred.NeedsRefresh(time.Now().UTC(), refreshLeeway) {
+			if _, rerr := c.RefreshAccessToken(ctx); rerr != nil {
+				failedProactiveToken = strings.TrimSpace(cred.AccessToken)
+			}
+		}
 	}
 	status, raw, err := c.doJSONOnce(ctx, method, path, reqBody, respOut, useAuth)
-	if err != nil && useAuth && status == http.StatusUnauthorized && c.cred != nil && strings.TrimSpace(c.cred.RefreshToken) != "" {
-		if _, rerr := c.RefreshAccessToken(ctx); rerr == nil {
-			return c.doJSONOnce(ctx, method, path, reqBody, respOut, useAuth)
+	if err != nil && useAuth && status == http.StatusUnauthorized {
+		if cred := c.Credential(); cred != nil && strings.TrimSpace(cred.RefreshToken) != "" {
+			curTok := strings.TrimSpace(cred.AccessToken)
+			if failedProactiveToken == "" || curTok != failedProactiveToken {
+				if _, rerr := c.RefreshAccessToken(ctx); rerr == nil {
+					return c.doJSONOnce(ctx, method, path, reqBody, respOut, useAuth)
+				}
+			}
 		}
 	}
 	return status, raw, err
@@ -246,8 +273,10 @@ func (c *Client) doJSONOnce(ctx context.Context, method, path string, reqBody an
 	if reqBody != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if useAuth && c.cred != nil && strings.TrimSpace(c.cred.AccessToken) != "" {
-		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(c.cred.AccessToken))
+	if useAuth {
+		if cred := c.Credential(); cred != nil && strings.TrimSpace(cred.AccessToken) != "" {
+			req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(cred.AccessToken))
+		}
 	}
 
 	resp, err := c.httpClient.Do(req)
@@ -337,11 +366,11 @@ func (c *Client) PollDeviceLogin(ctx context.Context, deviceCode string) (*infra
 		return nil, ErrAuthorizationPending
 	}
 	var payload struct {
-		Status       string     `json:"status"`
-		AccessToken  string     `json:"access_token"`
-		RefreshToken string     `json:"refresh_token"`
-		Username     string     `json:"username"`
-		Email        string     `json:"email"`
+		Status           string     `json:"status"`
+		AccessToken      string     `json:"access_token"`
+		RefreshToken     string     `json:"refresh_token"`
+		Username         string     `json:"username"`
+		Email            string     `json:"email"`
 		ExpiresIn        int64      `json:"expires_in"`
 		ExpiresAt        *time.Time `json:"expires_at"`
 		AccessExpiresAt  *time.Time `json:"access_expires_at"`
@@ -366,11 +395,11 @@ func (c *Client) PollDeviceLogin(ctx context.Context, deviceCode string) (*infra
 		exp = &t
 	}
 	return &infra.Credential{
-		Hub:          infra.CanonicalHub(c.baseURL),
-		AccessToken:  payload.AccessToken,
-		RefreshToken: payload.RefreshToken,
-		Username:     payload.Username,
-		Email:        payload.Email,
+		Hub:              infra.CanonicalHub(c.baseURL),
+		AccessToken:      payload.AccessToken,
+		RefreshToken:     payload.RefreshToken,
+		Username:         payload.Username,
+		Email:            payload.Email,
 		ExpiresAt:        exp,
 		RefreshExpiresAt: payload.RefreshExpiresAt,
 		UpdatedAt:        now,

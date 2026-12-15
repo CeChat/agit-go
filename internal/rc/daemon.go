@@ -2,13 +2,18 @@ package rc
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"mime"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -18,12 +23,18 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+const (
+	maxRPCBodyBytes   = 2 << 20 // 2 MiB
+	maxWSMessageBytes = 2 << 20 // 2 MiB
+)
+
 // DaemonState is persisted to $AGIT_HOME/rc/daemon.json while agitd is running.
 type DaemonState struct {
 	PID       int    `json:"pid"`
 	Addr      string `json:"addr"`
 	StartedAt string `json:"started_at"`
 	Version   string `json:"version,omitempty"`
+	AuthToken string `json:"auth_token,omitempty"`
 }
 
 // DaemonStatePath returns $AGIT_HOME/rc/daemon.json.
@@ -74,6 +85,7 @@ type Daemon struct {
 	server    *http.Server
 	listener  net.Listener
 	addr      string
+	authToken string
 	startedAt time.Time
 	statePath string
 	running   bool
@@ -91,7 +103,10 @@ func NewDaemon(sup *Supervisor) *Daemon {
 	return &Daemon{
 		supervisor: sup,
 		upgrader: websocket.Upgrader{
-			CheckOrigin: func(r *http.Request) bool { return true },
+			CheckOrigin: func(r *http.Request) bool {
+				// Reject browser-initiated cross-site WebSocket handshakes (CSWSH).
+				return r.Header.Get("Origin") == ""
+			},
 		},
 	}
 }
@@ -108,6 +123,41 @@ func (d *Daemon) Addr() string {
 	return d.addr
 }
 
+// AuthToken returns the active per-start bearer token (empty if not started).
+func (d *Daemon) AuthToken() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.authToken
+}
+
+func generateAuthToken() (string, error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", fmt.Errorf("generate daemon auth token: %w", err)
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+func (d *Daemon) isAuthorized(r *http.Request, allowQuery bool) bool {
+	expected := d.AuthToken()
+	if expected == "" {
+		return false
+	}
+	var presented string
+	if authHeader := strings.TrimSpace(r.Header.Get("Authorization")); authHeader != "" {
+		if len(authHeader) <= len("Bearer ") || !strings.EqualFold(authHeader[:len("Bearer ")], "Bearer ") {
+			return false
+		}
+		presented = strings.TrimSpace(authHeader[len("Bearer "):])
+	} else if allowQuery {
+		presented = strings.TrimSpace(r.URL.Query().Get("token"))
+	}
+	if presented == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(presented), []byte(expected)) == 1
+}
+
 // Start binds addr, writes $AGIT_HOME/rc/daemon.json, and serves /health, /rpc, and /ws.
 func (d *Daemon) Start(ctx context.Context, addr string) error {
 	d.mu.Lock()
@@ -117,6 +167,12 @@ func (d *Daemon) Start(ctx context.Context, addr string) error {
 	}
 	if addr == "" {
 		addr = "127.0.0.1:0"
+	}
+
+	token, err := generateAuthToken()
+	if err != nil {
+		d.mu.Unlock()
+		return err
 	}
 
 	ln, err := net.Listen("tcp", addr)
@@ -150,6 +206,7 @@ func (d *Daemon) Start(ctx context.Context, addr string) error {
 		Addr:      ln.Addr().String(),
 		StartedAt: now.Format(time.RFC3339Nano),
 		Version:   "agitd-go/1.0",
+		AuthToken: token,
 	}, "", "  ")
 	if err != nil {
 		cancel()
@@ -168,6 +225,7 @@ func (d *Daemon) Start(ctx context.Context, addr string) error {
 	d.listener = ln
 	d.server = srv
 	d.addr = ln.Addr().String()
+	d.authToken = token
 	d.startedAt = now
 	d.statePath = statePath
 	d.baseCtx = baseCtx
@@ -196,6 +254,7 @@ func (d *Daemon) Stop() error {
 		return nil
 	}
 	d.running = false
+	d.authToken = ""
 	srv := d.server
 	statePath := d.statePath
 	cancel := d.cancel
@@ -247,9 +306,30 @@ func (d *Daemon) handleRPC(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !d.isAuthorized(r, false) {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="agitd"`)
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
+		http.Error(w, "unsupported media type: expected application/json", http.StatusUnsupportedMediaType)
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxRPCBodyBytes)
 	var req protocol.Frame
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		w.Header().Set("Content-Type", "application/json")
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			_ = json.NewEncoder(w).Encode(protocol.Frame{
+				Type:  "response",
+				Error: &protocol.RPCError{Code: -32600, Message: "request body too large"},
+			})
+			return
+		}
 		w.WriteHeader(http.StatusBadRequest)
 		_ = json.NewEncoder(w).Encode(protocol.Frame{
 			Type:  "response",
@@ -257,17 +337,24 @@ func (d *Daemon) handleRPC(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	resp := d.dispatchRPC(d.baseCtx, req)
+	// Ownership is derived server-side from the verified owner bearer token.
+	resp := d.dispatchRPC(d.baseCtx, req, true)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
 func (d *Daemon) handleWS(w http.ResponseWriter, r *http.Request) {
+	if !d.isAuthorized(r, true) {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="agitd"`)
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
 	conn, err := d.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
 	defer conn.Close()
+	conn.SetReadLimit(maxWSMessageBytes)
 
 	var writeMu sync.Mutex
 	sendFrame := func(f protocol.Frame) error {
@@ -327,14 +414,15 @@ func (d *Daemon) handleWS(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		resp := d.dispatchRPC(d.baseCtx, req)
+		// Ownership is derived server-side from the verified owner bearer token.
+		resp := d.dispatchRPC(d.baseCtx, req, true)
 		if err := sendFrame(resp); err != nil {
 			return
 		}
 	}
 }
 
-func (d *Daemon) dispatchRPC(ctx context.Context, req protocol.Frame) protocol.Frame {
+func (d *Daemon) dispatchRPC(ctx context.Context, req protocol.Frame, isOwner bool) protocol.Frame {
 	switch req.Method {
 	case "health":
 		return rpcOKFrame(req.ID, map[string]any{
@@ -404,12 +492,11 @@ func (d *Daemon) dispatchRPC(ctx context.Context, req protocol.Frame) protocol.F
 		var params struct {
 			SessionID      string                  `json:"session_id"`
 			PermissionMode protocol.PermissionMode `json:"permission_mode"`
-			IsOwner        bool                    `json:"is_owner"`
 		}
 		if err := json.Unmarshal(req.Params, &params); err != nil {
 			return rpcErrorFrame(req.ID, -32602, "invalid params: "+err.Error())
 		}
-		info, err := d.supervisor.SetPermissionMode(params.SessionID, params.PermissionMode, params.IsOwner)
+		info, err := d.supervisor.SetPermissionMode(params.SessionID, params.PermissionMode, isOwner)
 		if err != nil {
 			code := -32000
 			if errors.Is(err, ErrOwnerRequired) {

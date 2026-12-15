@@ -244,11 +244,17 @@ func addOpsCommands(root *cobra.Command, app *App) {
 		Short: "Show RC daemon status and supervised runtime capabilities",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			state, _ := rc.ReadDaemonState()
+			var safeState *rc.DaemonState
+			if state != nil {
+				cp := *state
+				cp.AuthToken = ""
+				safeState = &cp
+			}
 			running := rc.IsRunning()
 			caps := rc.RuntimeCapabilities()
 			return app.EmitResult("rc status", map[string]any{
 				"running":      running,
-				"state":        state,
+				"state":        safeState,
 				"capabilities": caps,
 			}, func() error {
 				fmt.Fprintf(app.Out, "RC Daemon running: %v\n", running)

@@ -406,3 +406,82 @@ func TestVault_ConcurrentRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestVault_MaxIterationsKDFAndAtomicSaveFailure(t *testing.T) {
+	dir := t.TempDir()
+	vp := filepath.Join(dir, "high-iters.json")
+	validSalt := base64.RawURLEncoding.EncodeToString(make([]byte, 16))
+	b, _ := json.Marshal(vaultDiskFormat{
+		Version:    1,
+		KDF:        kdfPBKDF2SHA256,
+		Salt:       validSalt,
+		Iterations: maxPBKDF2Iterations + 1,
+	})
+	if err := os.WriteFile(vp, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenVaultWithPassphrase(vp, "pw"); err == nil {
+		t.Error("expected error when PBKDF2 iterations exceed maxPBKDF2Iterations")
+	}
+
+	// Device-key vault loadLocked rejects non-device-key KDF.
+	home := t.TempDir()
+	v, err := OpenVaultAt(home)
+	if err != nil {
+		t.Fatalf("OpenVaultAt: %v", err)
+	}
+	if _, err := v.Add("k1", "v1-secret"); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	vaultPath := filepath.Join(home, vaultFileName)
+	raw, err := os.ReadFile(vaultPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var disk vaultDiskFormat
+	if err := json.Unmarshal(raw, &disk); err != nil {
+		t.Fatal(err)
+	}
+	disk.KDF = kdfPBKDF2SHA256
+	tampered, _ := json.Marshal(disk)
+	if err := os.WriteFile(vaultPath, tampered, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenVaultAt(home); err == nil {
+		t.Error("OpenVaultAt expected error when disk.KDF != kdfDeviceKey")
+	}
+
+	// Failed saveLocked in Add and Remove must not mutate in-memory entries.
+	home2 := t.TempDir()
+	v2, err := OpenVaultAt(home2)
+	if err != nil {
+		t.Fatalf("OpenVaultAt(home2): %v", err)
+	}
+	if _, err := v2.Add("keep", "original-secret"); err != nil {
+		t.Fatalf("Add(keep): %v", err)
+	}
+	// Point vaultPath to a non-existent nested file under a regular file so save fails reliably.
+	blocker := filepath.Join(home2, "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	v2.mu.Lock()
+	v2.vaultPath = filepath.Join(blocker, "secret-vault.json")
+	v2.mu.Unlock()
+
+	if _, err := v2.Add("fail-add", "should-not-stick"); err == nil {
+		t.Fatal("expected Add to fail when vaultPath is unwritable")
+	}
+	vals, _ := v2.Values()
+	if len(vals) != 1 || vals[0] != "original-secret" {
+		t.Fatalf("Add save failure mutated in-memory entries: %v", vals)
+	}
+
+	if _, err := v2.Remove("keep"); err == nil {
+		t.Fatal("expected Remove to fail when vaultPath is unwritable")
+	}
+	vals, _ = v2.Values()
+	if len(vals) != 1 || vals[0] != "original-secret" {
+		t.Fatalf("Remove save failure mutated in-memory entries: %v", vals)
+	}
+}

@@ -186,3 +186,14 @@ func TestAttributesText_IdempotentAndPreservesUserRules(t *testing.T) {
 		t.Fatalf("AttributesText not idempotent:\ngot:\n%s\nwant:\n%s", again, initial)
 	}
 }
+
+func TestPrepareRawLines_NilSession(t *testing.T) {
+	got, err := PrepareRawLines(nil, nil, "")
+	if err != nil || got != nil {
+		t.Fatalf("PrepareRawLines(nil, nil, '') = (%q, %v), want (nil, nil)", got, err)
+	}
+	got, err = PrepareRawLines(nil, []byte("not json at all"), "omp")
+	if err != nil || got != nil {
+		t.Fatalf("PrepareRawLines(nil, non-json, 'omp') = (%q, %v), want (nil, nil)", got, err)
+	}
+}

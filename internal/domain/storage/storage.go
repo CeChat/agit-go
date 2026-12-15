@@ -520,7 +520,7 @@ func PrepareRawLines(session *adapter.Session, raw []byte, runtime string) ([]by
 			}
 		}
 	}
-	if len(session.Events) == 0 {
+	if session == nil || len(session.Events) == 0 {
 		return nil, nil
 	}
 	var buf bytes.Buffer

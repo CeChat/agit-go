@@ -138,6 +138,18 @@ func TestParseErrors(t *testing.T) {
 		"owner/repo@main:",
 		"owner/repo@bad..branch",
 		"owner/repo@bad branch",
+		"-owner/repo",
+		"owner/-repo",
+		"owner/repo@-main",
+		"@--upload-pack",
+		"owner/repo@main:../secret",
+		"owner/repo@main:a/../b",
+		`owner/repo@main:a\..\b`,
+		"owner/repo@main:/etc/passwd",
+		`owner/repo@main:\windows\system32`,
+		`owner/repo@main:C:\secret.txt`,
+		"owner/repo@main:foo\x00bar",
+		"owner/repo@main:foo\nbar",
 	}
 
 	for _, in := range bad {

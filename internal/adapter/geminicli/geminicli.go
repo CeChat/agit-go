@@ -303,14 +303,30 @@ func (a *Adapter) Render(session *adapter.Session) ([]byte, error) {
 				"content":   ev.Text,
 			})
 		case adapter.EventToolUse, adapter.EventFileEdit:
+			var args any = map[string]any{}
+			if strings.TrimSpace(ev.Text) != "" {
+				var m map[string]any
+				if json.Unmarshal([]byte(ev.Text), &m) == nil && m != nil {
+					args = m
+				} else {
+					args = map[string]any{"input": ev.Text}
+				}
+			}
 			msgs = append(msgs, map[string]any{
 				"id":        fmt.Sprintf("m_%06d", i+1),
 				"type":      "gemini",
 				"timestamp": ts,
 				"toolCalls": []map[string]any{{
 					"name": firstNonEmpty(ev.Tool, "unknown"),
-					"args": ev.Text,
+					"args": args,
 				}},
+			})
+		case adapter.EventCompactSummary:
+			msgs = append(msgs, map[string]any{
+				"id":        fmt.Sprintf("m_%06d", i+1),
+				"type":      "summary",
+				"timestamp": ts,
+				"summary":   ev.Text,
 			})
 		}
 	}
@@ -351,7 +367,7 @@ func (a *Adapter) Install(session *adapter.Session, raw []byte, sourceRuntime st
 		return nil, err
 	}
 	dir := filepath.Join(root, "sessions")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
 
@@ -386,7 +402,7 @@ func (a *Adapter) Install(session *adapter.Session, raw []byte, sourceRuntime st
 	}
 
 	outPath := filepath.Join(dir, fmt.Sprintf("session-%s.json", sanitizeFilenameID(id)))
-	if err := os.WriteFile(outPath, data, 0o644); err != nil {
+	if err := os.WriteFile(outPath, data, 0o600); err != nil {
 		return nil, err
 	}
 	return &adapter.Installed{

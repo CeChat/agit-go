@@ -73,8 +73,22 @@ func (a *Adapter) Capabilities() adapter.Capability {
 //  1. OMP_PROFILE (if set and != "default") -> ~/.omp/profiles/<profile>/agent
 //  2. Else if PI_CODING_AGENT_DIR is set and non-empty -> $PI_CODING_AGENT_DIR
 //  3. Else -> ~/.omp/agent
+func isValidProfileName(profile string) bool {
+	if profile == "" || profile == "." || strings.Contains(profile, "..") {
+		return false
+	}
+	if strings.ContainsAny(profile, "/\\\x00") {
+		return false
+	}
+	return true
+}
+
 func AgentDir() (string, error) {
-	if profile := strings.TrimSpace(os.Getenv("OMP_PROFILE")); profile != "" && profile != "default" {
+	rawProfile := os.Getenv("OMP_PROFILE")
+	if profile := strings.TrimSpace(rawProfile); profile != "" && profile != "default" {
+		if strings.ContainsAny(rawProfile, "/\\\x00") || !isValidProfileName(profile) {
+			return "", fmt.Errorf("omp: invalid OMP_PROFILE %q", profile)
+		}
 		home, err := os.UserHomeDir()
 		if err != nil {
 			return "", fmt.Errorf("resolve user home for OMP_PROFILE: %w", err)
@@ -868,23 +882,23 @@ func (a *Adapter) Parse(raw []byte) (*adapter.Session, error) {
 		entries = append(entries, e)
 		if e.id != "" {
 			treeNodes[e.id] = e
-			if e.hasActiveLeaf {
-				if e.activeLeafNull {
-					explicitLeafID = ""
-					leafCleared = true
-				} else if e.activeLeafID != "" {
-					explicitLeafID = e.activeLeafID
-					leafCleared = false
-					if e.activeLeafID == e.id {
-						lastSelfSelectedID = e.id
-					}
-				}
-			} else {
-				lastSelfSelectedID = e.id
-				// A self-selecting tree entry appended after a leaf pointer supersedes it.
+		}
+		if e.hasActiveLeaf {
+			if e.activeLeafNull {
 				explicitLeafID = ""
+				leafCleared = true
+			} else if e.activeLeafID != "" {
+				explicitLeafID = e.activeLeafID
 				leafCleared = false
+				if e.id != "" && e.activeLeafID == e.id {
+					lastSelfSelectedID = e.id
+				}
 			}
+		} else if e.id != "" {
+			lastSelfSelectedID = e.id
+			// A self-selecting tree entry appended after a leaf pointer supersedes it.
+			explicitLeafID = ""
+			leafCleared = false
 		}
 	}
 	if err := scanner.Err(); err != nil {
@@ -897,7 +911,15 @@ func (a *Adapter) Parse(raw []byte) (*adapter.Session, error) {
 	if leafID == "" && !leafCleared {
 		leafID = lastSelfSelectedID
 	}
-	if leafID != "" && len(treeNodes) > 0 {
+	if leafCleared && explicitLeafID == "" {
+		var nonTree []rawEntry
+		for _, e := range entries {
+			if e.id == "" {
+				nonTree = append(nonTree, e)
+			}
+		}
+		active = nonTree
+	} else if leafID != "" && len(treeNodes) > 0 {
 		if _, exists := treeNodes[leafID]; !exists && lastSelfSelectedID != "" {
 			leafID = lastSelfSelectedID
 		}
@@ -1632,7 +1654,6 @@ func (a *Adapter) Render(session *adapter.Session) ([]byte, error) {
 		tool string
 	}
 	var pendingCalls []pendingCall
-	var lastCallID string
 	nodeIdx := 0
 
 	popCallID := func(toolName string) string {
@@ -1647,7 +1668,7 @@ func (a *Adapter) Render(session *adapter.Session) ([]byte, error) {
 			pendingCalls = pendingCalls[1:]
 			return id
 		}
-		return lastCallID
+		return ""
 	}
 
 	for _, ev := range session.Events {
@@ -1660,6 +1681,9 @@ func (a *Adapter) Render(session *adapter.Session) ([]byte, error) {
 		var rec map[string]any
 		switch ev.Kind {
 		case adapter.EventUserPrompt, adapter.EventUserInterjection:
+			if ev.Kind == adapter.EventUserPrompt {
+				pendingCalls = nil
+			}
 			nodeIdx++
 			id := nextNodeID(nodeIdx)
 			msg := map[string]any{
@@ -1704,7 +1728,6 @@ func (a *Adapter) Render(session *adapter.Session) ([]byte, error) {
 			nodeIdx++
 			id := nextNodeID(nodeIdx)
 			callID := fmt.Sprintf("call_%06d", nodeIdx)
-			lastCallID = callID
 			toolName := ev.Tool
 			if toolName == "" {
 				if ev.Kind == adapter.EventFileEdit {
@@ -1795,7 +1818,11 @@ func (a *Adapter) Render(session *adapter.Session) ([]byte, error) {
 			}
 			prevID = id
 
-		case adapter.EventTurnEnd, adapter.EventOther:
+		case adapter.EventTurnEnd:
+			pendingCalls = nil
+			continue
+
+		case adapter.EventOther:
 			continue
 		}
 
@@ -1815,6 +1842,18 @@ func (a *Adapter) Install(session *adapter.Session, raw []byte, sourceRuntime st
 	if session == nil && len(raw) == 0 {
 		return nil, errors.New("omp: session and raw bytes are both empty")
 	}
+	toRender := session
+	if toRender == nil && len(raw) > 0 {
+		parsed, err := a.Parse(raw)
+		if err != nil {
+			if sourceRuntime != RuntimeID {
+				return nil, err
+			}
+		} else {
+			toRender = parsed
+		}
+	}
+
 	targetCwd := cwd
 	var sessID string
 	if session != nil {
@@ -1822,34 +1861,28 @@ func (a *Adapter) Install(session *adapter.Session, raw []byte, sourceRuntime st
 		if targetCwd == "" {
 			targetCwd = session.Cwd
 		}
+	} else if toRender != nil {
+		sessID = toRender.ID
+		if targetCwd == "" {
+			targetCwd = toRender.Cwd
+		}
 	}
 	if sessID == "" {
 		sessID = uuid.NewString()
-	}
-
-	dir, err := ProjectDir(targetCwd)
-	if err != nil {
-		return nil, err
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, fmt.Errorf("omp: create project dir: %w", err)
 	}
 
 	var data []byte
 	if sourceRuntime == RuntimeID && len(raw) > 0 {
 		data = raw
 	} else {
-		toRender := session
-		if toRender == nil {
-			parsed, err := a.Parse(raw)
-			if err != nil {
-				return nil, err
-			}
-			toRender = parsed
-		}
 		cloned := *toRender
-		if cloned.ID == "" {
+		if session == nil && cloned.ID != "" {
+			sessID = cloned.ID
+		} else {
 			cloned.ID = sessID
+		}
+		if targetCwd == "" && cloned.Cwd != "" {
+			targetCwd = cloned.Cwd
 		}
 		if cloned.Cwd == "" {
 			cloned.Cwd = targetCwd
@@ -1861,9 +1894,17 @@ func (a *Adapter) Install(session *adapter.Session, raw []byte, sourceRuntime st
 		data = rendered
 	}
 
+	dir, err := ProjectDir(targetCwd)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("omp: create project dir: %w", err)
+	}
+
 	ts := time.Now().UTC().Format("2006-01-02T15-04-05-000Z")
 	outPath := filepath.Join(dir, fmt.Sprintf("%s_%s.jsonl", ts, sanitizeFilenameID(sessID)))
-	if err := os.WriteFile(outPath, data, 0o644); err != nil {
+	if err := os.WriteFile(outPath, data, 0o600); err != nil {
 		return nil, fmt.Errorf("omp: write session file: %w", err)
 	}
 

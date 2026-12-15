@@ -104,6 +104,9 @@ func addHubCollabCommands(root *cobra.Command, app *App) {
 			if org == "" {
 				return exitcode.Wrap(exitcode.Usage, errors.New("organization name is required"))
 			}
+			if err := infra.ValidatePathSegment(org); err != nil {
+				return exitcode.Wrap(exitcode.Usage, fmt.Errorf("invalid organization name %q: %w", org, err))
+			}
 			if orgReposRemote {
 				client, err := hub.NewClient(infra.HubURL())
 				if err != nil {

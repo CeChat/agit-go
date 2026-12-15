@@ -20,14 +20,14 @@ func (m *mockAdapter) Aliases() []string { return []string{m.id + "-alias"} }
 func (m *mockAdapter) Capabilities() adapter.Capability {
 	return adapter.Capability{CanRender: m.canRender}
 }
-func (m *mockAdapter) Discover() ([]adapter.SessionRef, error)      { return nil, nil }
-func (m *mockAdapter) Locate(string) (string, error)                { return "", nil }
-func (m *mockAdapter) Parse([]byte) (*adapter.Session, error)       { return nil, nil }
-func (m *mockAdapter) Render(*adapter.Session) ([]byte, error)      { return []byte("rendered"), nil }
-func (m *mockAdapter) RecordClass(map[string]any) adapter.RecordClass { return adapter.RecordUnknown }
-func (m *mockAdapter) StartCommand(string) string                   { return "" }
+func (m *mockAdapter) Discover() ([]adapter.SessionRef, error)             { return nil, nil }
+func (m *mockAdapter) Locate(string) (string, error)                       { return "", nil }
+func (m *mockAdapter) Parse([]byte) (*adapter.Session, error)              { return nil, nil }
+func (m *mockAdapter) Render(*adapter.Session) ([]byte, error)             { return []byte("rendered"), nil }
+func (m *mockAdapter) RecordClass(map[string]any) adapter.RecordClass      { return adapter.RecordUnknown }
+func (m *mockAdapter) StartCommand(string) string                          { return "" }
 func (m *mockAdapter) ResumeCommand(string, string, string, string) string { return "" }
-func (m *mockAdapter) SkillDir() (string, error)                    { return "", nil }
+func (m *mockAdapter) SkillDir() (string, error)                           { return "", nil }
 func (m *mockAdapter) Install(s *adapter.Session, raw []byte, sourceRuntime, cwd string) (*adapter.Installed, error) {
 	m.gotSource = sourceRuntime
 	m.gotCwd = cwd

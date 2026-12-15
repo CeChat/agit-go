@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -383,7 +385,7 @@ func TestGitHelpersAuthHeaders(t *testing.T) {
 	logFile := filepath.Join(tmpDir, "git-args.log")
 	fakeGit := filepath.Join(tmpDir, "fake-git.sh")
 
-	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + logFile + "\n"
+	script := "#!/bin/sh\nprintf '%s|%s|%s|%s\\n' \"$*\" \"$GIT_CONFIG_COUNT\" \"$GIT_CONFIG_KEY_0\" \"$GIT_CONFIG_VALUE_0\" >> " + logFile + "\n"
 	if err := os.WriteFile(fakeGit, []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake git: %v", err)
 	}
@@ -435,21 +437,39 @@ func TestGitHelpersAuthHeaders(t *testing.T) {
 		t.Fatalf("expected 4 git invocations, got %d: %q", len(lines), string(raw))
 	}
 	for i := 0; i < 3; i++ {
-		if !strings.Contains(lines[i], "-c http.extraHeader=Authorization: Bearer my-secret-token") {
-			t.Fatalf("invocation %d missing auth header: %q", i, lines[i])
+		parts := strings.SplitN(lines[i], "|", 4)
+		if len(parts) != 4 {
+			t.Fatalf("unexpected log format on line %d: %q", i, lines[i])
+		}
+		if strings.Contains(parts[0], "my-secret-token") || strings.Contains(parts[0], "http.extraHeader") {
+			t.Fatalf("invocation %d leaked token into argv: %q", i, parts[0])
+		}
+		if parts[1] != "1" || parts[2] != "http.extraHeader" || parts[3] != "Authorization: Bearer my-secret-token" {
+			t.Fatalf("invocation %d missing env auth config: %q", i, lines[i])
 		}
 	}
-	if !strings.Contains(lines[0], "clone "+c.BaseURL()+"/alice/demo.git") {
+	if !strings.Contains(lines[0], "clone -- "+c.BaseURL()+"/alice/demo.git") {
 		t.Fatalf("unexpected clone args: %q", lines[0])
 	}
-	if !strings.Contains(lines[1], "fetch origin") {
+	if !strings.HasPrefix(lines[1], "fetch -- origin|") {
 		t.Fatalf("unexpected fetch args (expected default origin): %q", lines[1])
 	}
-	if !strings.Contains(lines[2], "push origin HEAD:refs/heads/main") {
+	if !strings.HasPrefix(lines[2], "push -- origin HEAD:refs/heads/main|") {
 		t.Fatalf("unexpected push args (expected default origin): %q", lines[2])
 	}
-	if strings.Contains(lines[3], "Authorization") || lines[3] != "fetch upstream" {
-		t.Fatalf("expected unauthenticated fetch upstream, got %q", lines[3])
+	if strings.Contains(lines[3], "Authorization") || lines[3] != "fetch -- upstream|||" {
+		t.Fatalf("expected unauthenticated fetch -- upstream, got %q", lines[3])
+	}
+
+	// Reject leading '-' option injection on remote and refspec.
+	if err := c.Fetch(ctx, tmpDir, "--upload-pack=evil"); err == nil {
+		t.Fatal("expected error for leading '-' remote in Fetch")
+	}
+	if err := c.Push(ctx, tmpDir, "--receive-pack=evil", "main"); err == nil {
+		t.Fatal("expected error for leading '-' remote in Push")
+	}
+	if err := c.Push(ctx, tmpDir, "origin", "--force"); err == nil {
+		t.Fatal("expected error for leading '-' refspec in Push")
 	}
 }
 
@@ -822,4 +842,100 @@ func TestClient_ProactiveRefreshBeforeExpiry(t *testing.T) {
 	if refreshCalls != 1 {
 		t.Fatalf("expected 1 proactive refresh, got %d", refreshCalls)
 	}
+}
+
+func TestClient_NoRedundantRefreshOnProactiveFailureAndSaveError(t *testing.T) {
+	t.Setenv("AGIT_HOME", t.TempDir())
+	t.Setenv("AGIT_TOKEN", "")
+
+	var refreshCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/auth/refresh":
+			refreshCalls.Add(1)
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"refresh token revoked"}`))
+		case "/api/auth/me":
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	nearExp := time.Now().UTC().Add(5 * time.Second)
+	c, err := NewClient(srv.URL)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	c.SetCredential(&infra.Credential{
+		Hub:          srv.URL,
+		AccessToken:  "stale-at",
+		RefreshToken: "revoked-rt",
+		ExpiresAt:    &nearExp,
+	})
+
+	if _, err := c.WhoAmI(context.Background()); err == nil {
+		t.Fatal("expected 401 error")
+	}
+	if got := refreshCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 refresh attempt (no redundant second refresh), got %d", got)
+	}
+
+	// Verify RefreshAccessToken surfaces SaveCredential error when credentials.json cannot be written.
+	badHome := t.TempDir()
+	t.Setenv("AGIT_HOME", badHome)
+	if err := os.MkdirAll(filepath.Join(badHome, "credentials.json"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token":  "new-at",
+			"refresh_token": "new-rt",
+			"expires_in":    3600,
+		})
+	}))
+	defer okSrv.Close()
+
+	c2, err := NewClient(okSrv.URL)
+	if err == nil {
+		t.Fatal("expected NewClient to fail when credentials.json is a directory")
+	}
+	// Construct client directly to test RefreshAccessToken save error surfacing.
+	c2 = &Client{
+		httpClient: okSrv.Client(),
+		baseURL:    okSrv.URL,
+		cred: &infra.Credential{
+			Hub:          okSrv.URL,
+			AccessToken:  "old-at",
+			RefreshToken: "old-rt",
+		},
+	}
+	if _, err := c2.RefreshAccessToken(context.Background()); err == nil || !strings.Contains(err.Error(), "save refreshed credential") {
+		t.Fatalf("expected save refreshed credential error, got %v", err)
+	}
+}
+
+func TestClient_ConcurrentCredentialAccess(t *testing.T) {
+	t.Setenv("AGIT_HOME", t.TempDir())
+	t.Setenv("AGIT_TOKEN", "")
+	c, _ := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"username": "alice"})
+	}, "tok-initial")
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_ = c.Credential()
+			_ = c.EnsureFreshToken(context.Background())
+		}()
+		go func() {
+			defer wg.Done()
+			c.SetCredential(&infra.Credential{Hub: c.BaseURL(), AccessToken: "tok-updated"})
+		}()
+	}
+	wg.Wait()
 }

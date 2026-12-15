@@ -1,6 +1,6 @@
-# agent.md — AI Coding Agent Operating Manual (`aggo` v0.3.4)
+# agent.md — AI Coding Agent Operating Manual (`aggo` v0.3.5)
 
-> Authoritative, self-contained operating manual for autonomous AI coding agents (`omp` / `oh-my-pi`, Claude Code, Codex, OpenCode, Pi, Gemini CLI) working **inside** or **integrating with** **aggo** (`v0.3.4`, `github.com/CeChat/agit-go`).
+> Authoritative, self-contained operating manual for autonomous AI coding agents (`omp` / `oh-my-pi`, Claude Code, Codex, OpenCode, Pi, Gemini CLI) working **inside** or **integrating with** **aggo** (`v0.3.5`, `github.com/CeChat/agit-go`).
 >
 > For the full multi-agent engineering playbook, complete 34-package repository specification, CI/release matrix, and contributor checklists, see **[`AGENTS.md`](AGENTS.md)**.
 
@@ -58,7 +58,7 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o aggo ./cmd/aggo
 go test -race -count=1 -v ./internal/adapter/all/... -run 'TestOMPPiSharedEnvDisambiguation|TestOMPMultiAgentRichCrossRuntimeRoundTrip'
 go test -race -count=1 -v ./internal/commands/... -run 'TestE2EMultiRuntimeRoundtrip'
 
-# 4. Coverage baseline check (target: 90.9%+) and short fuzz smoke
+# 4. Coverage baseline check (target: ~89%) and short fuzz smoke
 make cover
 make fuzz
 ```
@@ -112,11 +112,11 @@ Autonomous agents consuming `aggo` as a memory/provenance backend should prefer 
 | `agit_status` | List adopted session links in `$AGIT_HOME/store`. | `{}` |
 | `agit_discover` | Discover native sessions on disk (`omp`, `pi`, `claude-code`, `codex`, `opencode`, `gemini-cli`, or all). | `runtime` (optional string) |
 | `agit_log` | Show commit history for a saved session ref (`owner/repo@branch`). | `ref` (optional string), `limit` (optional int, default `20`) |
-| `agit_show` | Return normalized Session IR, metadata, and Markdown summary for a ref. | `ref` (optional string) |
-| `agit_search` | Query local AgentGit repos (e.g. `runtime:omp keyword`). | `query` (string) |
-| `agit_context` | Generate a compact LLM-ready handoff summary for a saved session ref. | `ref` (optional string) |
-| `agit_diff` | Compute a turn-level diff between two refs. | `base` (string), `target` (string) |
-| `agit_scan` | Scan a saved session ref for secrets and credentials. | `ref` (optional string) |
+| `agit_show` | Return normalized Session IR, metadata, and Markdown summary for a ref. | `ref` (**required** string) |
+| `agit_search` | Query local AgentGit repos (e.g. `runtime:omp keyword`). | `query` (**required** string), `limit` (optional int) |
+| `agit_context` | Generate a compact LLM-ready handoff summary for a saved session ref. | `ref` (**required** string), `max_turns` (optional int), `redact` (optional bool) |
+| `agit_diff` | Compute a turn-level diff between two refs. | `base` (**required** string), `target` (**required** string) |
+| `agit_scan` | Scan a saved session ref for secrets and credentials. | `ref` (**required** string) |
 
 ### B. CLI `--json` Contract & Agent Handoff Commands
 
@@ -141,7 +141,7 @@ aggo --json scan owner/repo@main --fail
 
 - **[`AGENTS.md`](AGENTS.md)** — Full Multi-Agent Engineering Playbook, 34-package specification, CI/Release matrix, security & redaction rules, and extension checklists
 - **[`README.md`](README.md)** — Project overview, installer, live verification matrix, and 16-runtime capability matrix
-- **[`CHANGELOG.md`](CHANGELOG.md)** — Release history through `v0.3.4`
+- **[`CHANGELOG.md`](CHANGELOG.md)** — Release history through `v0.3.5`
 - **[`docs/architecture.md`](docs/architecture.md)** — Layered architecture, Layout v1, Hub token refresh, hash chain, IR & CI/Release pipelines
 - **[`docs/omp-guide.md`](docs/omp-guide.md)** — First-class `omp` (`oh-my-pi` v19.6.1) integration, multi-agent sub-sessions, hooks, and RC supervision
 - **[`docs/commands.md`](docs/commands.md)** — Complete CLI command reference, flags, exit codes, and `--json` examples

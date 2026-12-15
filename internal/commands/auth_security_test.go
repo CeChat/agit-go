@@ -368,3 +368,60 @@ func TestAuthSecurity_PrivacyModesAndShare(t *testing.T) {
 		t.Fatalf("expected envelope file at %s: %v", envFile, err)
 	}
 }
+
+func TestAuthSecurity_LoginJSONRedactsTokens(t *testing.T) {
+	setupCmdTestEnv(t)
+
+	deviceTok := "oauth_" + "secret_access_999"
+	deviceRefresh := "oauth_" + "secret_refresh_888"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/auth/device/code":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"device_code":      "dev-1",
+				"user_code":        "CODE-1",
+				"verification_uri": "https://hub.example/device",
+				"interval":         1,
+				"expires_in":       60,
+			})
+		case "/api/auth/device/token":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  deviceTok,
+				"refresh_token": deviceRefresh,
+				"username":      "alice",
+				"email":         "alice@example.test",
+				"expires_in":    3600,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("AGIT_HUB_URL", srv.URL)
+
+	// --token --json must not leak token
+	pat := "pat_" + "secret_direct_777"
+	out, _, err := runRootCmd(t, "", "login", "--token", pat, "--user", "alice", "--hub", srv.URL, "--json")
+	if err != nil {
+		t.Fatalf("login --token --json failed: %v", err)
+	}
+	if strings.Contains(out, pat) || strings.Contains(out, "access_token") || strings.Contains(out, "refresh_token") {
+		t.Fatalf("login --token --json leaked token:\n%s", out)
+	}
+	if !strings.Contains(out, `"username": "alice"`) || !strings.Contains(out, `"hub":`) {
+		t.Fatalf("login --token --json missing expected DTO fields:\n%s", out)
+	}
+
+	// device login --json must not leak access_token or refresh_token
+	out, _, err = runRootCmd(t, "", "login", "--json")
+	if err != nil {
+		t.Fatalf("device login --json failed: %v", err)
+	}
+	if strings.Contains(out, deviceTok) || strings.Contains(out, deviceRefresh) || strings.Contains(out, "access_token") || strings.Contains(out, "refresh_token") {
+		t.Fatalf("device login --json leaked token:\n%s", out)
+	}
+	if !strings.Contains(out, `"email": "alice@example.test"`) || !strings.Contains(out, `"expires_at"`) {
+		t.Fatalf("device login --json missing expected DTO fields:\n%s", out)
+	}
+}

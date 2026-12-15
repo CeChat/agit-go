@@ -288,6 +288,13 @@ func (a *Adapter) Parse(raw []byte) (*adapter.Session, error) {
 }
 
 func parseMessageObj(m map[string]any, ln *int) []adapter.Event {
+	switch strVal(m["type"]) {
+	case "summary", "compaction":
+		if txt := firstNonEmpty(strVal(m["summary"]), strVal(m["text"]), strVal(m["content"])); strings.TrimSpace(txt) != "" {
+			return []adapter.Event{{Kind: adapter.EventCompactSummary, Text: txt, Timestamp: strVal(m["timestamp"]), Line: ln}}
+		}
+		return nil
+	}
 	role := strVal(m["role"])
 	ts := strVal(m["timestamp"])
 	if info, ok := m["info"].(map[string]any); ok {
@@ -391,6 +398,15 @@ func (a *Adapter) Render(session *adapter.Session) ([]byte, error) {
 				"parts":     []map[string]any{{"type": "text", "text": ev.Text}},
 			})
 		case adapter.EventToolUse, adapter.EventFileEdit:
+			var input any = map[string]any{}
+			if strings.TrimSpace(ev.Text) != "" {
+				var m map[string]any
+				if json.Unmarshal([]byte(ev.Text), &m) == nil && m != nil {
+					input = m
+				} else {
+					input = map[string]any{"input": ev.Text}
+				}
+			}
 			msgs = append(msgs, map[string]any{
 				"id":        fmt.Sprintf("msg_%06d", i+1),
 				"role":      "assistant",
@@ -398,7 +414,7 @@ func (a *Adapter) Render(session *adapter.Session) ([]byte, error) {
 				"parts": []map[string]any{{
 					"type":  "tool",
 					"tool":  firstNonEmpty(ev.Tool, "unknown"),
-					"input": ev.Text,
+					"input": input,
 				}},
 			})
 		case adapter.EventToolResult:
@@ -408,6 +424,13 @@ func (a *Adapter) Render(session *adapter.Session) ([]byte, error) {
 				"tool":      ev.Tool,
 				"timestamp": ts,
 				"text":      ev.Text,
+			})
+		case adapter.EventCompactSummary:
+			msgs = append(msgs, map[string]any{
+				"id":        fmt.Sprintf("msg_%06d", i+1),
+				"type":      "summary",
+				"timestamp": ts,
+				"summary":   ev.Text,
 			})
 		}
 	}
@@ -447,7 +470,7 @@ func (a *Adapter) Install(session *adapter.Session, raw []byte, sourceRuntime st
 		return nil, err
 	}
 	dir := filepath.Join(dataDir, "sessions")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
 
@@ -482,7 +505,7 @@ func (a *Adapter) Install(session *adapter.Session, raw []byte, sourceRuntime st
 	}
 
 	outPath := filepath.Join(dir, sanitizeFilenameID(id)+".json")
-	if err := os.WriteFile(outPath, data, 0o644); err != nil {
+	if err := os.WriteFile(outPath, data, 0o600); err != nil {
 		return nil, err
 	}
 	return &adapter.Installed{

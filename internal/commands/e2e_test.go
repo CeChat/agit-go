@@ -131,7 +131,7 @@ func TestE2EOMPLifecycleAndCrossRuntimeResume(t *testing.T) {
 	if err != nil {
 		t.Fatalf("export --redact failed: %v", err)
 	}
-	if strings.Contains(out, "AKIA" + "IOSFODNN7EXAMPLE") {
+	if strings.Contains(out, "AKIA"+"IOSFODNN7EXAMPLE") {
 		t.Fatalf("expected AWS key to be redacted in export:\n%s", out)
 	}
 

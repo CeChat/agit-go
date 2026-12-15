@@ -126,15 +126,27 @@ func (s *Supervisor) StartSession(ctx context.Context, opts StartSessionOptions)
 		}
 	}
 
+	// Reserve sessionID atomically before launching the subprocess to prevent TOCTOU races.
 	s.mu.Lock()
 	if _, exists := s.sessions[sessionID]; exists {
 		s.mu.Unlock()
 		return nil, fmt.Errorf("session %q already exists", sessionID)
 	}
+	s.sessions[sessionID] = nil
 	s.mu.Unlock()
+
+	committed := false
+	defer func() {
+		if !committed {
+			s.mu.Lock()
+			delete(s.sessions, sessionID)
+			s.mu.Unlock()
+		}
+	}()
 
 	procCtx, cancel := context.WithCancel(ctx)
 	cmd := exec.CommandContext(procCtx, spec.Binary, spec.Args...)
+	configureProcessGroup(cmd)
 	if spec.Cwd != "" {
 		cmd.Dir = spec.Cwd
 	}
@@ -155,12 +167,15 @@ func (s *Supervisor) StartSession(ctx context.Context, opts StartSessionOptions)
 	if err != nil {
 		cancel()
 		_ = stdin.Close()
+		_ = stdout.Close()
 		return nil, fmt.Errorf("create stderr pipe: %w", err)
 	}
 
 	if err := cmd.Start(); err != nil {
 		cancel()
 		_ = stdin.Close()
+		_ = stdout.Close()
+		_ = stderr.Close()
 		return nil, fmt.Errorf("start harness %s (%s): %w", spec.Runtime, spec.Binary, err)
 	}
 
@@ -188,6 +203,7 @@ func (s *Supervisor) StartSession(ctx context.Context, opts StartSessionOptions)
 
 	s.mu.Lock()
 	s.sessions[sessionID] = ms
+	committed = true
 	s.mu.Unlock()
 
 	var ioWG sync.WaitGroup
@@ -295,9 +311,9 @@ func (s *Supervisor) emit(ms *managedSession, ev adapter.Event) {
 func (s *Supervisor) Subscribe(sessionID string) (<-chan protocol.TurnEvent, func(), error) {
 	if sessionID != "" {
 		s.mu.RLock()
-		_, ok := s.sessions[sessionID]
+		ms, ok := s.sessions[sessionID]
 		s.mu.RUnlock()
-		if !ok {
+		if !ok || ms == nil {
 			return nil, nil, ErrSessionNotFound
 		}
 	}
@@ -323,7 +339,7 @@ func (s *Supervisor) StopSession(sessionID string) error {
 	s.mu.RLock()
 	ms, ok := s.sessions[sessionID]
 	s.mu.RUnlock()
-	if !ok {
+	if !ok || ms == nil {
 		return ErrSessionNotFound
 	}
 
@@ -334,14 +350,15 @@ func (s *Supervisor) StopSession(sessionID string) error {
 		ms.stdin = nil
 	}
 	ms.mu.Unlock()
-	ms.cancel()
+	terminateProcessGroup(ms.cmd)
+	if ms.cancel != nil {
+		ms.cancel()
+	}
 
 	select {
 	case <-ms.done:
 	case <-time.After(3 * time.Second):
-		if ms.cmd.Process != nil {
-			_ = ms.cmd.Process.Kill()
-		}
+		killProcessGroup(ms.cmd)
 		<-ms.done
 	}
 	return nil
@@ -351,8 +368,10 @@ func (s *Supervisor) StopSession(sessionID string) error {
 func (s *Supervisor) StopAll() {
 	s.mu.RLock()
 	ids := make([]string, 0, len(s.sessions))
-	for id := range s.sessions {
-		ids = append(ids, id)
+	for id, ms := range s.sessions {
+		if ms != nil {
+			ids = append(ids, id)
+		}
 	}
 	s.mu.RUnlock()
 	for _, id := range ids {
@@ -365,6 +384,9 @@ func (s *Supervisor) ListSessions() []protocol.SessionInfo {
 	s.mu.RLock()
 	out := make([]protocol.SessionInfo, 0, len(s.sessions))
 	for _, ms := range s.sessions {
+		if ms == nil {
+			continue
+		}
 		out = append(out, ms.snapshot())
 	}
 	s.mu.RUnlock()
@@ -383,7 +405,7 @@ func (s *Supervisor) GetSession(sessionID string) (*protocol.SessionInfo, error)
 	s.mu.RLock()
 	ms, ok := s.sessions[sessionID]
 	s.mu.RUnlock()
-	if !ok {
+	if !ok || ms == nil {
 		return nil, ErrSessionNotFound
 	}
 	info := ms.snapshot()
@@ -395,7 +417,7 @@ func (s *Supervisor) SendInput(sessionID string, input string) (protocol.Deliver
 	s.mu.RLock()
 	ms, ok := s.sessions[sessionID]
 	s.mu.RUnlock()
-	if !ok {
+	if !ok || ms == nil {
 		return "", ErrSessionNotFound
 	}
 
@@ -437,7 +459,7 @@ func (s *Supervisor) SetPermissionMode(sessionID string, mode protocol.Permissio
 	s.mu.RLock()
 	ms, ok := s.sessions[sessionID]
 	s.mu.RUnlock()
-	if !ok {
+	if !ok || ms == nil {
 		return nil, ErrSessionNotFound
 	}
 

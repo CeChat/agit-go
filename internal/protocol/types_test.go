@@ -6,6 +6,7 @@ func TestPermissionModeMethods(t *testing.T) {
 	tests := []struct {
 		name         string
 		mode         PermissionMode
+		valid        bool
 		isDangerous  bool
 		loosensGuard bool
 		strictness   uint8
@@ -13,6 +14,7 @@ func TestPermissionModeMethods(t *testing.T) {
 		{
 			name:         "plan",
 			mode:         PermissionPlan,
+			valid:        true,
 			isDangerous:  false,
 			loosensGuard: false,
 			strictness:   0,
@@ -20,6 +22,7 @@ func TestPermissionModeMethods(t *testing.T) {
 		{
 			name:         "default",
 			mode:         PermissionDefault,
+			valid:        true,
 			isDangerous:  false,
 			loosensGuard: false,
 			strictness:   1,
@@ -27,6 +30,7 @@ func TestPermissionModeMethods(t *testing.T) {
 		{
 			name:         "accept_edits",
 			mode:         PermissionAcceptEdits,
+			valid:        true,
 			isDangerous:  false,
 			loosensGuard: true,
 			strictness:   2,
@@ -34,6 +38,7 @@ func TestPermissionModeMethods(t *testing.T) {
 		{
 			name:         "auto",
 			mode:         PermissionAuto,
+			valid:        true,
 			isDangerous:  false,
 			loosensGuard: true,
 			strictness:   3,
@@ -41,6 +46,7 @@ func TestPermissionModeMethods(t *testing.T) {
 		{
 			name:         "bypass",
 			mode:         PermissionBypass,
+			valid:        true,
 			isDangerous:  true,
 			loosensGuard: true,
 			strictness:   4,
@@ -48,21 +54,26 @@ func TestPermissionModeMethods(t *testing.T) {
 		{
 			name:         "unknown",
 			mode:         PermissionMode("custom-unknown"),
+			valid:        false,
 			isDangerous:  false,
-			loosensGuard: false,
+			loosensGuard: true,
 			strictness:   1,
 		},
 		{
 			name:         "empty",
 			mode:         PermissionMode(""),
+			valid:        false,
 			isDangerous:  false,
-			loosensGuard: false,
+			loosensGuard: true,
 			strictness:   1,
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.mode.Valid(); got != tc.valid {
+				t.Errorf("PermissionMode(%q).Valid() = %v, want %v", tc.mode, got, tc.valid)
+			}
 			if got := tc.mode.IsDangerous(); got != tc.isDangerous {
 				t.Errorf("PermissionMode(%q).IsDangerous() = %v, want %v", tc.mode, got, tc.isDangerous)
 			}

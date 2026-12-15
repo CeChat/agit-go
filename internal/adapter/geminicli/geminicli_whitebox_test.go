@@ -1,6 +1,7 @@
 package geminicli
 
 import (
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
@@ -265,5 +266,58 @@ func TestGeminiCLIRenderRecordClassAndInstallSafety(t *testing.T) {
 	}
 	if firstNonEmpty("", " ") != "" {
 		t.Fatalf("firstNonEmpty failed")
+	}
+}
+
+func TestGeminiCLIRenderToolArgsObjectAndCompactSummaryAndPerms(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("GEMINI_HOME", home)
+	a := New()
+
+	raw, err := a.Render(&adapter.Session{
+		ID:  "gc-fidelity-1",
+		Cwd: "/work",
+		Events: []adapter.Event{
+			{Kind: adapter.EventToolUse, Tool: "read_file", Text: `{"path":"main.go"}`},
+			{Kind: adapter.EventCompactSummary, Text: "Compacted earlier turns"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("Unmarshal rendered: %v", err)
+	}
+	msgs, _ := doc["messages"].([]any)
+	if len(msgs) != 2 {
+		t.Fatalf("expected 2 messages, got %d", len(msgs))
+	}
+	m0, _ := msgs[0].(map[string]any)
+	calls, _ := m0["toolCalls"].([]any)
+	c0, _ := calls[0].(map[string]any)
+	argsObj, ok := c0["args"].(map[string]any)
+	if !ok || argsObj["path"] != "main.go" {
+		t.Fatalf("expected args to be JSON object (not double-encoded string), got %T %#v", c0["args"], c0["args"])
+	}
+
+	parsed, err := a.Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse rendered: %v", err)
+	}
+	if len(parsed.Events) != 2 || parsed.Events[1].Kind != adapter.EventCompactSummary || parsed.Events[1].Text != "Compacted earlier turns" {
+		t.Fatalf("compact summary roundtrip failed: %+v", parsed.Events)
+	}
+
+	inst, err := a.Install(parsed, nil, "other", "/work")
+	if err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	if st, err := os.Stat(filepath.Dir(inst.Path)); err != nil || st.Mode().Perm() != 0o700 {
+		t.Fatalf("dir perm = %v (err=%v), want 0700", st.Mode().Perm(), err)
+	}
+	if st, err := os.Stat(inst.Path); err != nil || st.Mode().Perm() != 0o600 {
+		t.Fatalf("file perm = %v (err=%v), want 0600", st.Mode().Perm(), err)
 	}
 }

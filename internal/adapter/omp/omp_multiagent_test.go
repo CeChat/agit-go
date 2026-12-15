@@ -268,13 +268,13 @@ func TestOMPMultiAgentSubagentTaskAndDiscovery(t *testing.T) {
 	legacyTranscript := `{"type":"session","version":3,"id":"legacy-bucket-1","timestamp":"2026-12-15T07:00:00Z","cwd":"` + wsUnderTmp + `"}` + "\n"
 
 	files := map[string]string{
-		parentPath:                                   parentTranscript,
-		filepath.Join(subDir, "Scout.jsonl"):         scoutTranscript,
-		filepath.Join(nestedDir, "Helper.jsonl"):     helperTranscript,
-		filepath.Join(subDir, "Reviewer.jsonl"):      reviewerTranscript,
-		filepath.Join(subDir, "Reviewer.jsonl.aborted"): "",
-		filepath.Join(subDir, "__advisor.main.jsonl"):   advisorTranscript,
-		filepath.Join(subDir, "Scout.jsonl.123.bak"):    scoutTranscript,
+		parentPath:                                                                    parentTranscript,
+		filepath.Join(subDir, "Scout.jsonl"):                                          scoutTranscript,
+		filepath.Join(nestedDir, "Helper.jsonl"):                                      helperTranscript,
+		filepath.Join(subDir, "Reviewer.jsonl"):                                       reviewerTranscript,
+		filepath.Join(subDir, "Reviewer.jsonl.aborted"):                               "",
+		filepath.Join(subDir, "__advisor.main.jsonl"):                                 advisorTranscript,
+		filepath.Join(subDir, "Scout.jsonl.123.bak"):                                  scoutTranscript,
 		filepath.Join(legacyBucket, "2026-12-15T07-00-00-000Z_legacy-bucket-1.jsonl"): legacyTranscript,
 	}
 	for p, content := range files {

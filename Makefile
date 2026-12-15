@@ -2,7 +2,7 @@
 
 BINARY   ?= aggo
 PKG      ?= ./cmd/aggo
-VERSION  ?= 0.3.0-go
+VERSION  ?= $(shell v=$$(git describe --tags --abbrev=0 2>/dev/null | sed -E 's/^(aggo-)?v//'); echo "$${v:-0.3.5}")
 GO       ?= go
 FUZZTIME ?= 5s
 DIST_DIR ?= dist
@@ -30,7 +30,7 @@ install: ## Install aggo into GOBIN / GOPATH/bin
 test: ## Run unit and integration test suite
 	$(GO) test -count=1 ./...
 
-test-race: ## Run test suite with Go race detector
+test-race: vet ## Run go vet and test suite with Go race detector
 	$(GO) test -race -count=1 ./...
 
 cover: ## Generate coverage.out and print total coverage percentage

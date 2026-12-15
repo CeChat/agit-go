@@ -325,3 +325,62 @@ func TestServeCtxCancelAndIOErrors(t *testing.T) {
 		t.Fatalf("expected ping response for id 9, got %q", buf.String())
 	}
 }
+
+func TestServerHardening_LineLimitVersionAndPanicRecovery(t *testing.T) {
+	srv := NewServer("agit", "1.0")
+	srv.RegisterTool(ToolDef{Name: "panic_tool", Description: "panics"}, func(ctx context.Context, args json.RawMessage) (ToolResult, error) {
+		panic("boom inside tool")
+	})
+
+	// 1. Invalid jsonrpc version -> ErrCodeInvalidRequest (-32600).
+	for _, rawReq := range []string{
+		`{"id":1,"method":"ping"}`,
+		`{"jsonrpc":"1.0","id":2,"method":"ping"}`,
+	} {
+		raw, ok := srv.HandleRequest(context.Background(), []byte(rawReq))
+		if !ok {
+			t.Fatalf("expected error response for %s", rawReq)
+		}
+		var resp Response
+		if err := json.Unmarshal(raw, &resp); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if resp.Error == nil || resp.Error.Code != ErrCodeInvalidRequest {
+			t.Fatalf("expected ErrCodeInvalidRequest (-32600) for %s, got %+v", rawReq, resp.Error)
+		}
+	}
+
+	// 2. Panicking tool handler -> recovered as ErrCodeInternalError (-32603).
+	raw, ok := srv.HandleRequest(context.Background(), []byte(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"panic_tool"}}`))
+	if !ok {
+		t.Fatal("expected response for panicking tool")
+	}
+	var panicResp Response
+	if err := json.Unmarshal(raw, &panicResp); err != nil {
+		t.Fatalf("unmarshal panicResp: %v", err)
+	}
+	if panicResp.Error == nil || panicResp.Error.Code != ErrCodeInternalError || !strings.Contains(panicResp.Error.Message, "boom inside tool") {
+		t.Fatalf("expected ErrCodeInternalError (-32603), got %+v", panicResp.Error)
+	}
+
+	// 3. Oversized line (> 4 MiB) -> ErrCodeInvalidRequest, followed by normal ping.
+	oversized := `{"jsonrpc":"2.0","id":4,"method":"ping","params":"` + strings.Repeat("x", maxLineBytes+128) + `"}` + "\n"
+	validPing := `{"jsonrpc":"2.0","id":5,"method":"ping"}` + "\n"
+	var out bytes.Buffer
+	if err := srv.Serve(context.Background(), strings.NewReader(oversized+validPing), &out); err != nil {
+		t.Fatalf("Serve failed: %v", err)
+	}
+	lines := strings.Split(strings.TrimRight(out.String(), "\n"), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 responses, got %d: %q", len(lines), out.String())
+	}
+	var overResp, pingResp Response
+	_ = json.Unmarshal([]byte(lines[0]), &overResp)
+	_ = json.Unmarshal([]byte(lines[1]), &pingResp)
+	if overResp.Error == nil || overResp.Error.Code != ErrCodeInvalidRequest {
+		t.Fatalf("expected ErrCodeInvalidRequest for oversized line, got %+v", overResp.Error)
+	}
+	if pingResp.Error != nil {
+		t.Fatalf("expected subsequent ping to succeed, got %+v", pingResp.Error)
+	}
+}

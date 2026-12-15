@@ -15,17 +15,22 @@ func (c *Client) RepoGitURL(owner, name string) string {
 	return fmt.Sprintf("%s/%s/%s.git", c.baseURL, url.PathEscape(owner), url.PathEscape(name))
 }
 
-// gitAuthArgs returns the git -c arguments needed to authenticate with the Hub
-// when a bearer token is configured.
-func (c *Client) gitAuthArgs() []string {
-	if c.cred == nil {
+// gitAuthEnv returns git config environment variables needed to authenticate
+// with the Hub when a bearer token is configured, avoiding secrets in argv.
+func (c *Client) gitAuthEnv() []string {
+	cred := c.Credential()
+	if cred == nil {
 		return nil
 	}
-	tok := strings.TrimSpace(c.cred.AccessToken)
+	tok := strings.TrimSpace(cred.AccessToken)
 	if tok == "" {
 		return nil
 	}
-	return []string{"-c", "http.extraHeader=Authorization: Bearer " + tok}
+	return []string{
+		"GIT_CONFIG_COUNT=1",
+		"GIT_CONFIG_KEY_0=http.extraHeader",
+		"GIT_CONFIG_VALUE_0=Authorization: Bearer " + tok,
+	}
 }
 
 func isGitAuthError(err error) bool {
@@ -43,12 +48,13 @@ func isGitAuthError(err error) bool {
 
 func (c *Client) runAuthenticatedGit(ctx context.Context, repoDir string, gitArgs ...string) error {
 	_ = c.EnsureFreshToken(ctx)
-	args := append(c.gitAuthArgs(), gitArgs...)
-	_, err := infra.RunGit(ctx, repoDir, nil, args...)
-	if err != nil && isGitAuthError(err) && c.cred != nil && strings.TrimSpace(c.cred.RefreshToken) != "" {
-		if _, rerr := c.RefreshAccessToken(ctx); rerr == nil {
-			args = append(c.gitAuthArgs(), gitArgs...)
-			_, err = infra.RunGit(ctx, repoDir, nil, args...)
+	_, err := infra.RunGitWithEnv(ctx, repoDir, c.gitAuthEnv(), gitArgs...)
+	if err != nil && isGitAuthError(err) {
+		cred := c.Credential()
+		if cred != nil && strings.TrimSpace(cred.RefreshToken) != "" {
+			if _, rerr := c.RefreshAccessToken(ctx); rerr == nil {
+				_, err = infra.RunGitWithEnv(ctx, repoDir, c.gitAuthEnv(), gitArgs...)
+			}
 		}
 	}
 	return err
@@ -62,7 +68,7 @@ func (c *Client) Clone(ctx context.Context, owner, name, destDir string) error {
 	if strings.TrimSpace(destDir) == "" {
 		return errors.New("destination directory is required")
 	}
-	return c.runAuthenticatedGit(ctx, "", "clone", c.RepoGitURL(owner, name), destDir)
+	return c.runAuthenticatedGit(ctx, "", "clone", "--", c.RepoGitURL(owner, name), destDir)
 }
 
 // Fetch runs git fetch against remote in repoDir with Hub bearer authentication when configured.
@@ -70,10 +76,14 @@ func (c *Client) Fetch(ctx context.Context, repoDir, remote string) error {
 	if strings.TrimSpace(repoDir) == "" {
 		return errors.New("repository directory is required")
 	}
-	if strings.TrimSpace(remote) == "" {
+	remote = strings.TrimSpace(remote)
+	if remote == "" {
 		remote = "origin"
 	}
-	return c.runAuthenticatedGit(ctx, repoDir, "fetch", remote)
+	if strings.HasPrefix(remote, "-") {
+		return fmt.Errorf("invalid git remote %q: must not start with '-'", remote)
+	}
+	return c.runAuthenticatedGit(ctx, repoDir, "fetch", "--", remote)
 }
 
 // Push runs git push against remote (with optional refspec) in repoDir with Hub bearer authentication.
@@ -81,11 +91,19 @@ func (c *Client) Push(ctx context.Context, repoDir, remote, refspec string) erro
 	if strings.TrimSpace(repoDir) == "" {
 		return errors.New("repository directory is required")
 	}
-	if strings.TrimSpace(remote) == "" {
+	remote = strings.TrimSpace(remote)
+	if remote == "" {
 		remote = "origin"
 	}
-	gitArgs := []string{"push", remote}
-	if strings.TrimSpace(refspec) != "" {
+	if strings.HasPrefix(remote, "-") {
+		return fmt.Errorf("invalid git remote %q: must not start with '-'", remote)
+	}
+	refspec = strings.TrimSpace(refspec)
+	if refspec != "" && strings.HasPrefix(refspec, "-") {
+		return fmt.Errorf("invalid git refspec %q: must not start with '-'", refspec)
+	}
+	gitArgs := []string{"push", "--", remote}
+	if refspec != "" {
 		gitArgs = append(gitArgs, refspec)
 	}
 	return c.runAuthenticatedGit(ctx, repoDir, gitArgs...)

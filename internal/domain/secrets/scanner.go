@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	// InlineAllowPragma disables secret findings on any line containing this marker.
+	// InlineAllowPragma disables non-critical, non-custom secret findings on any line containing this marker.
 	InlineAllowPragma = "agit:allow-secret"
 
 	// DefaultEntropyThreshold is the minimum Shannon entropy (bits/byte) for
@@ -168,7 +168,7 @@ func (s *Scanner) ScanText(text string) []Finding {
 			end := start + len(lit)
 			offset = end
 
-			if s.isIgnored(text, lineIndex, start, lit) {
+			if s.isIgnored(text, lineIndex, start, lit, "custom_secret", SeverityCritical) {
 				continue
 			}
 			candidates = append(candidates, candidate{
@@ -205,7 +205,7 @@ func (s *Scanner) ScanText(text string) []Finding {
 				if rule.ExcludePrefix != "" && strings.HasPrefix(val, rule.ExcludePrefix) {
 					continue
 				}
-				if s.isIgnored(text, lineIndex, start, val) {
+				if s.isIgnored(text, lineIndex, start, val, rule.ID, rule.Severity) {
 					continue
 				}
 				candidates = append(candidates, candidate{
@@ -231,7 +231,7 @@ func (s *Scanner) ScanText(text string) []Finding {
 				if rule.ExcludePrefix != "" && strings.HasPrefix(val, rule.ExcludePrefix) {
 					continue
 				}
-				if s.isIgnored(text, lineIndex, start, val) {
+				if s.isIgnored(text, lineIndex, start, val, rule.ID, rule.Severity) {
 					continue
 				}
 				candidates = append(candidates, candidate{
@@ -274,12 +274,12 @@ func (s *Scanner) ScanText(text string) []Finding {
 			if ent < s.entropyThreshold {
 				continue
 			}
-			if s.isIgnored(text, lineIndex, start, val) {
-				continue
-			}
 			sev := SeverityMedium
 			if ent >= 4.2 && len(val) >= 24 {
 				sev = SeverityHigh
+			}
+			if s.isIgnored(text, lineIndex, start, val, "high_entropy_secret", sev) {
+				continue
 			}
 			candidates = append(candidates, candidate{
 				finding: Finding{
@@ -330,13 +330,15 @@ func (s *Scanner) ScanSession(session *adapter.Session) []Finding {
 	return all
 }
 
-func (s *Scanner) isIgnored(text string, li lineIndex, start int, val string) bool {
+func (s *Scanner) isIgnored(text string, li lineIndex, start int, val, ruleID string, severity Severity) bool {
 	if _, ok := s.allowlist[val]; ok {
 		return true
 	}
-	lineText := li.lineText(text, start)
-	if strings.Contains(lineText, InlineAllowPragma) {
-		return true
+	if ruleID != "custom_secret" && severity != SeverityCritical {
+		lineText := li.lineText(text, start)
+		if strings.Contains(lineText, InlineAllowPragma) {
+			return true
+		}
 	}
 	for _, re := range s.ignoreRegexes {
 		if re.MatchString(val) {

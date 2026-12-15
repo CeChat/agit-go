@@ -5,6 +5,23 @@ All notable changes to **aggo** (`github.com/CeChat/agit-go`) will be documented
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.5] - 2026-12-15
+
+### Security & Hardening
+- **Remote Control (`agitd`) daemon hardening**: Require bearer token authentication on daemon HTTP/WebSocket endpoints, enforce CSWSH/origin validation on WebSocket upgrades, and terminate supervised child process groups cleanly on shutdown.
+- **Hub Git transport & credential locking**: Pass Hub Git authentication via `GIT_CONFIG_*` environment variables instead of CLI arguments, add `--` option separators on Git subcommands, and guard credential reads/rotations with cross-process file locking.
+- **CLI credential redaction**: Redact raw access and refresh tokens from `aggo login --json` output envelopes.
+- **Repository & org path-traversal defense**: Validate and reject traversal segments in `repo.Open`, `RepoDir`, and `org` commands before resolving local filesystem paths.
+- **Privacy & secret redaction hardening**: Redact full multi-line PEM private key blocks end-to-end, harden `agit:allow-secret` suppression handling, and enforce fail-closed privacy policy evaluation.
+
+### Fixed
+- **OpenCode SQLite URI escaping & atomic cache**: Properly escape SQLite URI paths when opening `opencode.db` read-only and write `.aggo-cache` exports atomically.
+- **OMP / Pi leaf & parallel tool-call handling**: Fix `activeLeafId` tree reconstruction edge cases and parallel tool-call pairing in OMP and Pi adapters.
+- **`aggo scan --fail --json` single envelope**: Emit a single valid `cli-output` v2 JSON envelope on policy failure instead of duplicate output.
+
+### Changed
+- **CI, Release & Build hygiene**: Add `gofmt -l .` and `go mod verify` checks to `ci.yml`; verify zero dynamic `NEEDED` entries on `aarch64-unknown-linux-musl` static binaries via `readelf -d` in `ci.yml` and `release.yml`; update `Makefile` default `VERSION` fallback to `0.3.5` and wire `test-race` to depend on `vet`; ignore `/aggo` and `/aggo.exe` in `.gitignore`; and sync `README.md`, `agent.md`, `AGENTS.md`, and `docs/commands.md` with current code and MCP schemas.
+
 ## [0.3.4] - 2026-12-15
 
 ### Added

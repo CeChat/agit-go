@@ -161,7 +161,7 @@ func (a *IDEAdapter) SkillDir() (string, error) {
 	return filepath.Join(home, ".gemini", "config", "skills", "agit"), nil
 }
 
-func (a *IDEAdapter) StartCommand(_ string) string                               { return "" }
+func (a *IDEAdapter) StartCommand(_ string) string                                { return "" }
 func (a *IDEAdapter) ResumeCommand(_ string, _ string, _ string, _ string) string { return "" }
 
 func (a *IDEAdapter) sessionsDir() (string, error) {
@@ -443,7 +443,7 @@ func installTo(dir, runtimeID string, session *adapter.Session, raw []byte, sour
 	if id == "" {
 		id = uuid.NewString()
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
 	var data []byte
@@ -462,7 +462,7 @@ func installTo(dir, runtimeID string, session *adapter.Session, raw []byte, sour
 		}
 	}
 	outPath := filepath.Join(dir, id+".jsonl")
-	if err := os.WriteFile(outPath, data, 0o644); err != nil {
+	if err := os.WriteFile(outPath, data, 0o600); err != nil {
 		return nil, err
 	}
 	return &adapter.Installed{

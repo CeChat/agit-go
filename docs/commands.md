@@ -1,6 +1,6 @@
 # aggo CLI Reference & Cookbook
 
-Complete, task-oriented CLI reference for **aggo v0.3.4** (`github.com/CeChat/agit-go`) — lossless, Git-backed version control, secret scanning, and cross-runtime resume for AI coding agent sessions across 16 runtimes (including `omp` / `oh-my-pi`, `pi`, `claude-code`, `codex`, `opencode`, `gemini-cli`, and `antigravity-cli`).
+Complete, task-oriented CLI reference for **aggo v0.3.5** (`github.com/CeChat/agit-go`) — lossless, Git-backed version control, secret scanning, and cross-runtime resume for AI coding agent sessions across 16 runtimes (including `omp` / `oh-my-pi`, `pi`, `claude-code`, `codex`, `opencode`, `gemini-cli`, and `antigravity-cli`).
 
 ---
 
@@ -62,10 +62,10 @@ Every `aggo` command accepts these persistent flags:
 | `--json` | — | — | Emit a single structured `cli-output` v2 JSON envelope (implies `--no-color` and `--no-tui`). |
 | `--no-color` | — | `NO_COLOR=1` | Disable ANSI terminal colors. |
 | `--no-tui` | — | `AGIT_TUI=0` | Disable interactive TUI pickers/viewers and print plain tables. |
-| `--tui` | — | `AGIT_TUI=1` | Force interactive terminal UI. |
+| `--tui` | — | `AGIT_TUI=1` | Request interactive terminal UI (requires an attached TTY; disabled by `--no-tui`, `AGIT_TUI=0`, or `--json`). |
 | `--quiet` | `-q` | `AGIT_QUIET=1` | Suppress non-essential output. |
 | `--yes` | `-y` | `AGIT_YES=1` | Assume "yes" for interactive confirmation prompts. |
-| `--version` | `-v` | — | Print the CLI version (e.g. `v0.3.4`). |
+| `--version` | `-v` | — | Print the CLI version (e.g. `aggo version 0.3.5`). |
 
 Running bare `aggo` with no subcommand opens the interactive session picker (or prints an adopted-sessions table when `--no-tui`, non-TTY, or `--json` is active).
 
@@ -288,7 +288,7 @@ aggo pr create try-oauth2 acme/auth-audit@main -t "OAuth2 migration" --dry-run
 | `AGIT_GIT_BIN` | `git` in `PATH` | Path to a custom `git` executable. |
 | `AGIT_YES` | `0` | Set to `1` to auto-confirm prompts (equivalent to `-y`). |
 | `AGIT_QUIET` | `0` | Set to `1` to suppress non-essential output (equivalent to `-q`). |
-| `AGIT_TUI` | auto-TTY | Set to `1` to force TUI or `0` to disable TUI (equivalent to `--tui` / `--no-tui`). |
+| `AGIT_TUI` | auto-TTY | Interactive TUI requires an attached TTY; set to `0` (or pass `--no-tui`) to disable TUI, or `1` (`--tui`) to request it when attached to a TTY. |
 | `NO_COLOR` | unset | Set to `1` to disable ANSI colors (equivalent to `--no-color`). |
 | `AGIT_UPGRADE_API_URL` | GitHub Releases API | Custom releases endpoint for `aggo upgrade --check` (mirrors, proxies, offline tests). |
 | `OMP_PROFILE` | `default` | Selects an isolated OMP profile at `~/.omp/profiles/<profile>/agent`. |
@@ -298,6 +298,9 @@ aggo pr create try-oauth2 acme/auth-audit@main -t "OAuth2 migration" --dry-run
 | `CLAUDE_CONFIG_DIR` | `~/.claude` | Custom Claude Code configuration/session directory. |
 | `CODEX_HOME` | `~/.codex` | Custom Codex CLI home directory. |
 | `GEMINI_HOME` | `~/.gemini` | Custom Gemini CLI home directory. |
+| `HERMES_HOME` | `~/.hermes` | Custom Hermes agent home directory. |
+| `OPENCLAW_HOME` | `~/.openclaw` | Custom OpenClaw agent home directory. |
+| `WORKBUDDY_HOME` | `~/.workbuddy` | Custom WorkBuddy agent home directory. |
 | `XDG_DATA_HOME` / `XDG_CONFIG_HOME` | XDG defaults | Used by OpenCode adapter discovery. |
 
 ---

@@ -13,21 +13,21 @@ type stubAdapter struct {
 	aliases []string
 }
 
-func (s *stubAdapter) ID() string          { return s.id }
-func (s *stubAdapter) Label() string       { return s.label }
-func (s *stubAdapter) Aliases() []string   { return s.aliases }
-func (s *stubAdapter) Capabilities() Capability { return Capability{} }
+func (s *stubAdapter) ID() string                      { return s.id }
+func (s *stubAdapter) Label() string                   { return s.label }
+func (s *stubAdapter) Aliases() []string               { return s.aliases }
+func (s *stubAdapter) Capabilities() Capability        { return Capability{} }
 func (s *stubAdapter) Discover() ([]SessionRef, error) { return nil, nil }
-func (s *stubAdapter) Locate(string) (string, error) { return "", nil }
-func (s *stubAdapter) Parse([]byte) (*Session, error) { return nil, nil }
+func (s *stubAdapter) Locate(string) (string, error)   { return "", nil }
+func (s *stubAdapter) Parse([]byte) (*Session, error)  { return nil, nil }
 func (s *stubAdapter) Render(*Session) ([]byte, error) { return nil, nil }
 func (s *stubAdapter) Install(*Session, []byte, string, string) (*Installed, error) {
 	return nil, nil
 }
-func (s *stubAdapter) RecordClass(map[string]any) RecordClass { return RecordUnknown }
-func (s *stubAdapter) StartCommand(string) string             { return "" }
+func (s *stubAdapter) RecordClass(map[string]any) RecordClass              { return RecordUnknown }
+func (s *stubAdapter) StartCommand(string) string                          { return "" }
 func (s *stubAdapter) ResumeCommand(string, string, string, string) string { return "" }
-func (s *stubAdapter) SkillDir() (string, error)              { return "", nil }
+func (s *stubAdapter) SkillDir() (string, error)                           { return "", nil }
 
 func isolateRegistry(t *testing.T) {
 	t.Helper()

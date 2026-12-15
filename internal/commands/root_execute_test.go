@@ -292,10 +292,14 @@ func TestRootExecute_ExitCodesPlainAndJSON(t *testing.T) {
 				env = cur
 				count++
 			}
-			if count == 0 {
-				t.Fatalf("expected JSON envelope on stdout, got %q", stdout)
+			if count != 1 {
+				t.Fatalf("expected exactly 1 JSON envelope on stdout, got %d:\n%s", count, stdout)
 			}
-			if env.Schema != ui.JSONSchemaName || env.Command != "aggo" || env.OK || env.ExitCode != tc.wantCode.Int() || env.Category != tc.wantCode.String() || env.Error == "" {
+			wantCmd := "aggo"
+			if tc.wantCode == exitcode.Policy {
+				wantCmd = "scan"
+			}
+			if env.Schema != ui.JSONSchemaName || env.Command != wantCmd || env.OK || env.ExitCode != tc.wantCode.Int() || env.Category != tc.wantCode.String() || env.Error == "" {
 				t.Fatalf("unexpected error JSON envelope: %+v", env)
 			}
 		})

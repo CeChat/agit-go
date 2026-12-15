@@ -1,6 +1,7 @@
 package pi
 
 import (
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
@@ -265,5 +266,115 @@ func TestPiDiscoverFlatMovedDirLocateAndInstallSafety(t *testing.T) {
 	rel, err := filepath.Rel(targetDir, instEsc.Path)
 	if err != nil || strings.HasPrefix(rel, "..") || filepath.Dir(instEsc.Path) != targetDir {
 		t.Fatalf("path traversal escaped: path=%q dir=%q rel=%q", instEsc.Path, targetDir, rel)
+	}
+}
+
+func TestPiParseLeafSupersedeAndDanglingLeaf(t *testing.T) {
+	a := New()
+
+	// Subsequent tree node appended after leaf pointer must supersede explicitLeafID.
+	jsonlSupersede := strings.Join([]string{
+		`{"type":"session","version":3,"id":"pi-sup","cwd":"/work"}`,
+		`{"type":"message","id":"n1","parentId":null,"message":{"role":"user","content":"first"}}`,
+		`{"type":"message","id":"n2","parentId":"n1","message":{"role":"assistant","content":"reply1"}}`,
+		`{"type":"leaf","leafId":"n1"}`,
+		`{"type":"message","id":"n3","parentId":"n1","message":{"role":"assistant","content":"reply2-after-leaf"}}`,
+	}, "\n") + "\n"
+	sess, err := a.Parse([]byte(jsonlSupersede))
+	if err != nil {
+		t.Fatalf("Parse supersede: %v", err)
+	}
+	if len(sess.Events) != 2 || sess.Events[1].Text != "reply2-after-leaf" {
+		t.Fatalf("expected superseded leaf n3, got %+v", sess.Events)
+	}
+
+	// Dangling explicitLeafID must fall back to lastID instead of merging dead branches.
+	jsonlDangling := strings.Join([]string{
+		`{"type":"session","version":3,"id":"pi-dang","cwd":"/work"}`,
+		`{"type":"message","id":"n1","parentId":null,"message":{"role":"user","content":"root"}}`,
+		`{"type":"message","id":"dead","parentId":"n1","message":{"role":"assistant","content":"abandoned"}}`,
+		`{"type":"message","id":"live","parentId":"n1","message":{"role":"assistant","content":"active"}}`,
+		`{"type":"leaf","leafId":"nonexistent-node"}`,
+	}, "\n") + "\n"
+	sess2, err := a.Parse([]byte(jsonlDangling))
+	if err != nil {
+		t.Fatalf("Parse dangling: %v", err)
+	}
+	if len(sess2.Events) != 2 || sess2.Events[1].Text != "active" {
+		t.Fatalf("expected fallback to lastID (live), got %+v", sess2.Events)
+	}
+}
+
+func TestPiIsUnderOMPHomeSeparatorAware(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	insideDotDot := filepath.Join(home, ".omp", "..hidden", "sess.jsonl")
+	if !isUnderOMPHome(insideDotDot) {
+		t.Fatalf("expected %q to be under OMP home", insideDotDot)
+	}
+	outsideSibling := filepath.Join(home, ".omp-other", "sess.jsonl")
+	if isUnderOMPHome(outsideSibling) {
+		t.Fatalf("expected %q NOT to be under OMP home", outsideSibling)
+	}
+}
+
+func TestPiRenderPendingCallsResetAndInstallPerms(t *testing.T) {
+	agentDir := t.TempDir()
+	t.Setenv("PI_CODING_AGENT_DIR", agentDir)
+	a := New()
+
+	raw, err := a.Render(&adapter.Session{
+		ID:  "pi-pending-1",
+		Cwd: "/work",
+		Events: []adapter.Event{
+			{Kind: adapter.EventToolUse, Tool: "bash", Text: `{"cmd":"pwd"}`},
+			{Kind: adapter.EventToolResult, Tool: "bash", Text: "/work"},
+			{Kind: adapter.EventToolResult, Tool: "bash", Text: "orphan"},
+			{Kind: adapter.EventToolUse, Tool: "read", Text: `{"path":"a.go"}`},
+			{Kind: adapter.EventTurnEnd},
+			{Kind: adapter.EventToolResult, Tool: "read", Text: "after-turn-end"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+
+	var callIDs, resIDs []string
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		var rec map[string]any
+		if json.Unmarshal([]byte(line), &rec) != nil || strVal(rec["type"]) != "message" {
+			continue
+		}
+		msg, _ := rec["message"].(map[string]any)
+		switch strVal(msg["role"]) {
+		case "assistant":
+			if blocks, ok := msg["content"].([]any); ok {
+				for _, b := range blocks {
+					if bm, ok := b.(map[string]any); ok && strVal(bm["type"]) == "toolCall" {
+						callIDs = append(callIDs, strVal(bm["id"]))
+					}
+				}
+			}
+		case "toolResult":
+			resIDs = append(resIDs, strVal(msg["toolCallId"]))
+		}
+	}
+	if len(callIDs) != 2 || len(resIDs) != 3 {
+		t.Fatalf("calls=%v results=%v", callIDs, resIDs)
+	}
+	if resIDs[0] != callIDs[0] || resIDs[1] == callIDs[0] || resIDs[2] == callIDs[1] {
+		t.Fatalf("unexpected callID pairing: calls=%v results=%v", callIDs, resIDs)
+	}
+
+	inst, err := a.Install(&adapter.Session{ID: "pi-perm", Cwd: "/work"}, nil, "other", "/work")
+	if err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	if st, err := os.Stat(filepath.Dir(inst.Path)); err != nil || st.Mode().Perm() != 0o700 {
+		t.Fatalf("dir perm = %v (err=%v), want 0700", st.Mode().Perm(), err)
+	}
+	if st, err := os.Stat(inst.Path); err != nil || st.Mode().Perm() != 0o600 {
+		t.Fatalf("file perm = %v (err=%v), want 0600", st.Mode().Perm(), err)
 	}
 }

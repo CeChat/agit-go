@@ -59,9 +59,29 @@ func ReposDir() (string, error) {
 	return filepath.Join(h, "repos"), nil
 }
 
+// ValidatePathSegment validates a single path segment (e.g., owner, repo, or org)
+// against traversal, option injection, path separators, and control characters.
+func ValidatePathSegment(seg string) error {
+	if seg == "" || seg == "." || seg == ".." || strings.HasPrefix(seg, "-") {
+		return fmt.Errorf("invalid path segment %q", seg)
+	}
+	if strings.ContainsAny(seg, "/\\") {
+		return fmt.Errorf("invalid path segment %q", seg)
+	}
+	for i := 0; i < len(seg); i++ {
+		if seg[i] < 0x20 || seg[i] == 0x7f {
+			return fmt.Errorf("invalid path segment %q: contains control character", seg)
+		}
+	}
+	return nil
+}
+
 // RepoDir returns $AGIT_HOME/repos/<owner>/<name>.
 func RepoDir(owner, name string) (string, error) {
-	if owner == "" || name == "" || strings.ContainsAny(owner, "/\\") || strings.ContainsAny(name, "/\\") {
+	if err := ValidatePathSegment(owner); err != nil {
+		return "", fmt.Errorf("invalid repository coordinates %q/%q", owner, name)
+	}
+	if err := ValidatePathSegment(name); err != nil {
 		return "", fmt.Errorf("invalid repository coordinates %q/%q", owner, name)
 	}
 	dir, err := ReposDir()
@@ -116,6 +136,10 @@ func WriteStateFile(path string, data []byte) error {
 		return err
 	}
 	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
 		return err
 	}

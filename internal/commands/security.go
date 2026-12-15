@@ -48,10 +48,11 @@ func addSecurityCommands(root *cobra.Command, app *App) {
 				return err
 			}
 			findings := scanner.ScanSession(sess)
-			if err := app.EmitResult("scan", map[string]any{
+			payload := map[string]any{
 				"count":    len(findings),
 				"findings": findings,
-			}, func() error {
+			}
+			renderPlain := func() error {
 				if len(findings) == 0 {
 					fmt.Fprintln(app.Out, "No secrets detected.")
 					return nil
@@ -62,13 +63,19 @@ func addSecurityCommands(root *cobra.Command, app *App) {
 				}
 				fmt.Fprint(app.Out, tbl.Render())
 				return nil
-			}); err != nil {
-				return err
 			}
 			if scanFailOnFind && len(findings) > 0 {
-				return exitcode.Wrap(exitcode.Policy, fmt.Errorf("detected %d secret finding(s)", len(findings)))
+				policyErr := fmt.Errorf("detected %d secret finding(s)", len(findings))
+				if app.Flags.JSON {
+					if err := app.EmitJSONError("scan", exitcode.Policy, payload, policyErr.Error()); err != nil {
+						return err
+					}
+				} else if err := renderPlain(); err != nil {
+					return err
+				}
+				return exitcode.Wrap(exitcode.Policy, policyErr)
 			}
-			return nil
+			return app.EmitResult("scan", payload, renderPlain)
 		},
 	}
 	scanCmd.Flags().BoolVar(&scanFailOnFind, "fail", false, "exit with policy code (7) when secrets are found")

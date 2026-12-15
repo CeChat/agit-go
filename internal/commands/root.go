@@ -22,7 +22,7 @@ import (
 )
 
 // Version is the build version of aggo.
-var Version = "0.3.0-go"
+var Version = "0.3.5"
 
 // GlobalFlags holds CLI-wide output and interaction flags.
 type GlobalFlags struct {
@@ -36,10 +36,11 @@ type GlobalFlags struct {
 
 // App carries shared CLI state and I/O streams.
 type App struct {
-	Flags  GlobalFlags
-	Out    io.Writer
-	ErrOut io.Writer
-	In     io.Reader
+	Flags       GlobalFlags
+	Out         io.Writer
+	ErrOut      io.Writer
+	In          io.Reader
+	jsonEmitted bool
 }
 
 // NewApp returns an App connected to standard streams.
@@ -65,12 +66,20 @@ func (a *App) Theme() *ui.Theme {
 // EmitResult writes either a structured JSON envelope (when --json is set) or runs plainFn.
 func (a *App) EmitResult(cmdName string, data any, plainFn func() error) error {
 	if a.Flags.JSON {
+		a.jsonEmitted = true
 		return ui.EmitJSON(a.Out, cmdName, exitcode.Ok, data, "")
 	}
 	if plainFn != nil {
 		return plainFn()
 	}
 	return nil
+}
+
+// EmitJSONError writes a single structured JSON error envelope (with optional data)
+// and marks JSON output as already emitted so Execute() will not emit a duplicate envelope.
+func (a *App) EmitJSONError(cmdName string, code exitcode.Code, data any, errMsg string) error {
+	a.jsonEmitted = true
+	return ui.EmitJSON(a.Out, cmdName, code, data, errMsg)
 }
 
 // ResolveTarget resolves an explicit ref string or falls back to the current workspace binding.
@@ -273,7 +282,9 @@ func Execute() int {
 		code = catErr.Code
 	}
 	if app.Flags.JSON {
-		_ = ui.EmitJSON(app.Out, "aggo", code, nil, err.Error())
+		if !app.jsonEmitted {
+			_ = ui.EmitJSON(app.Out, "aggo", code, nil, err.Error())
+		}
 	} else {
 		fmt.Fprintf(app.ErrOut, "error: %v\n", err)
 	}

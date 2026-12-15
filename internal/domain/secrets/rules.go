@@ -57,10 +57,17 @@ func DefaultRules() []Rule {
 var builtinRules = []Rule{
 	{
 		ID:          "private_key_pem",
-		Description: "PEM private key header",
+		Description: "PEM private key",
 		Severity:    SeverityCritical,
-		Pattern:     regexp.MustCompile(`-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----`),
+		Pattern:     regexp.MustCompile(`(?s)-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----.*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----`),
 		Priority:    100,
+	},
+	{
+		ID:          "private_key_pem",
+		Description: "Truncated PEM private key",
+		Severity:    SeverityCritical,
+		Pattern:     regexp.MustCompile(`(?m)-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----(?:(?:[ \t]*\r?\n(?:Proc-Type|DEK-Info):[^\r\n]*)+(?:[ \t]*\r?\n)?)?(?:[ \t]*\r?\n[A-Za-z0-9+/=]{4,}[ \t]*\r?$)*`),
+		Priority:    99,
 	},
 	{
 		ID:          "anthropic_api_key",

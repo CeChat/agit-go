@@ -1,6 +1,7 @@
 package omp
 
 import (
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
@@ -186,5 +187,173 @@ func TestOMPParseRenderAndInstallEdgeCases(t *testing.T) {
 	}
 	if got := truncateRunes("abc", 1); got != "a" {
 		t.Fatalf("truncateRunes max=1 = %q", got)
+	}
+}
+
+func TestOMPProfileTraversalRejected(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	if isValidProfileName("foo\x00bar") {
+		t.Fatalf("isValidProfileName accepted NUL byte")
+	}
+	for _, bad := range []string{"../escape", "a/b", `a\b`, ".", "..", "a..b"} {
+		t.Setenv("OMP_PROFILE", bad)
+		if _, err := AgentDir(); err == nil {
+			t.Fatalf("AgentDir() accepted invalid OMP_PROFILE %q", bad)
+		}
+		if _, err := SessionsDir(); err == nil {
+			t.Fatalf("SessionsDir() accepted invalid OMP_PROFILE %q", bad)
+		}
+	}
+
+	t.Setenv("OMP_PROFILE", "work-profile_1")
+	dir, err := AgentDir()
+	if err != nil {
+		t.Fatalf("AgentDir valid profile: %v", err)
+	}
+	want := filepath.Join(home, ".omp", "profiles", "work-profile_1", "agent")
+	if dir != want {
+		t.Fatalf("AgentDir = %q, want %q", dir, want)
+	}
+}
+
+func TestOMPActiveLeafNullAndIDLessEntries(t *testing.T) {
+	a := New()
+
+	// Branch A (n1->n2) and Branch B (n1->n3), then activeLeafId: null clears active leaf.
+	jsonl := strings.Join([]string{
+		`{"type":"session","version":3,"id":"omp-null-leaf","cwd":"/work"}`,
+		`{"type":"session_init","cwd":"/work"}`,
+		`{"type":"message","id":"n1","parentId":null,"message":{"role":"user","content":"root prompt"}}`,
+		`{"type":"message","id":"n2","parentId":"n1","message":{"role":"assistant","content":"branch A"}}`,
+		`{"type":"message","id":"n3","parentId":"n1","message":{"role":"assistant","content":"branch B"}}`,
+		`{"type":"label","id":"n4","parentId":null,"activeLeafId":null,"label":"reset"}`,
+	}, "\n") + "\n"
+
+	sess, err := a.Parse([]byte(jsonl))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	for _, ev := range sess.Events {
+		if ev.Kind == adapter.EventUserPrompt || ev.Kind == adapter.EventAssistantReply {
+			t.Fatalf("activeLeafId: null must not merge abandoned branches, got event: %+v", ev)
+		}
+	}
+	if len(sess.Events) != 1 || sess.Events[0].Tool != "session_init" {
+		t.Fatalf("expected only non-tree session_init event, got %+v", sess.Events)
+	}
+
+	// ID-less entry carrying activeLeafId pointing to n2 must still select branch A.
+	jsonlIDLess := strings.Join([]string{
+		`{"type":"session","version":3,"id":"omp-idless-leaf","cwd":"/work"}`,
+		`{"type":"message","id":"n1","parentId":null,"message":{"role":"user","content":"root"}}`,
+		`{"type":"message","id":"n2","parentId":"n1","message":{"role":"assistant","content":"branch A"}}`,
+		`{"type":"message","id":"n3","parentId":"n1","message":{"role":"assistant","content":"branch B"}}`,
+		`{"type":"label","activeLeafId":"n2","label":"pick-A"}`,
+	}, "\n") + "\n"
+	sess2, err := a.Parse([]byte(jsonlIDLess))
+	if err != nil {
+		t.Fatalf("Parse id-less activeLeafId: %v", err)
+	}
+	var replies []string
+	for _, ev := range sess2.Events {
+		if ev.Kind == adapter.EventAssistantReply {
+			replies = append(replies, ev.Text)
+		}
+	}
+	if len(replies) != 1 || replies[0] != "branch A" {
+		t.Fatalf("expected only branch A reply, got %v", replies)
+	}
+}
+
+func TestOMPInstallNilSessionSyncsMetadataAndPerms(t *testing.T) {
+	agentDir := t.TempDir()
+	t.Setenv("OMP_PROFILE", "")
+	t.Setenv("PI_CODING_AGENT_DIR", agentDir)
+
+	a := New()
+	raw := []byte(strings.Join([]string{
+		`{"type":"session","version":3,"id":"omp-sync-42","cwd":"/tmp/omp-sync-proj"}`,
+		`{"type":"message","id":"n1","parentId":null,"message":{"role":"user","content":"hi"}}`,
+	}, "\n") + "\n")
+
+	inst, err := a.Install(nil, raw, "other", "")
+	if err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	if inst.SessionID != "omp-sync-42" || inst.Cwd != "/tmp/omp-sync-proj" {
+		t.Fatalf("Installed metadata not synced: %+v", inst)
+	}
+	wantDir, err := ProjectDir("/tmp/omp-sync-proj")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Dir(inst.Path) != wantDir {
+		t.Fatalf("installed dir = %q, want %q", filepath.Dir(inst.Path), wantDir)
+	}
+	if !strings.Contains(filepath.Base(inst.Path), "omp-sync-42") {
+		t.Fatalf("filename missing synced ID: %q", inst.Path)
+	}
+	if st, err := os.Stat(wantDir); err != nil || st.Mode().Perm() != 0o700 {
+		t.Fatalf("dir perm = %v (err=%v), want 0700", st.Mode().Perm(), err)
+	}
+	if st, err := os.Stat(inst.Path); err != nil || st.Mode().Perm() != 0o600 {
+		t.Fatalf("file perm = %v (err=%v), want 0600", st.Mode().Perm(), err)
+	}
+}
+
+func TestOMPRenderPendingCallsResetAndNoStaleReuse(t *testing.T) {
+	a := New()
+	raw, err := a.Render(&adapter.Session{
+		ID:  "omp-pending-1",
+		Cwd: "/work",
+		Events: []adapter.Event{
+			{Kind: adapter.EventToolUse, Tool: "read", Text: `{"path":"a.go"}`},
+			{Kind: adapter.EventToolResult, Tool: "read", Text: "ok"},
+			// Orphan result after queue is empty must NOT reuse the popped callID.
+			{Kind: adapter.EventToolResult, Tool: "read", Text: "extra"},
+			// Unmatched tool call followed by EventUserPrompt must be cleared.
+			{Kind: adapter.EventToolUse, Tool: "bash", Text: `{"cmd":"ls"}`},
+			{Kind: adapter.EventUserPrompt, Text: "next turn"},
+			{Kind: adapter.EventToolResult, Tool: "bash", Text: "stale-after-prompt"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+
+	var callIDs []string
+	var resIDs []string
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		var rec map[string]any
+		if json.Unmarshal([]byte(line), &rec) != nil || strVal(rec["type"]) != "message" {
+			continue
+		}
+		msg, _ := rec["message"].(map[string]any)
+		switch strVal(msg["role"]) {
+		case "assistant":
+			if blocks, ok := msg["content"].([]any); ok {
+				for _, b := range blocks {
+					if bm, ok := b.(map[string]any); ok && strVal(bm["type"]) == "toolCall" {
+						callIDs = append(callIDs, strVal(bm["id"]))
+					}
+				}
+			}
+		case "toolResult":
+			resIDs = append(resIDs, strVal(msg["toolCallId"]))
+		}
+	}
+	if len(callIDs) != 2 || len(resIDs) != 3 {
+		t.Fatalf("unexpected counts: calls=%v results=%v", callIDs, resIDs)
+	}
+	if resIDs[0] != callIDs[0] {
+		t.Fatalf("first result %q != first call %q", resIDs[0], callIDs[0])
+	}
+	if resIDs[1] == callIDs[0] {
+		t.Fatalf("orphan result reused already-popped callID %q", resIDs[1])
+	}
+	if resIDs[2] == callIDs[1] {
+		t.Fatalf("post-prompt result reused cleared callID %q", resIDs[2])
 	}
 }

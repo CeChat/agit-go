@@ -67,8 +67,8 @@ func Parse(input string) (Ref, error) {
 		// 1. Extract :path suffix (first ':').
 		if colonIdx := strings.IndexByte(right, ':'); colonIdx >= 0 {
 			pathPart := right[colonIdx+1:]
-			if pathPart == "" {
-				return Ref{}, fmt.Errorf("empty path after ':' in reference %q", input)
+			if err := validatePath(pathPart); err != nil {
+				return Ref{}, fmt.Errorf("invalid path in reference %q: %w", input, err)
 			}
 			r.Path = pathPart
 			right = right[:colonIdx]
@@ -205,6 +205,9 @@ func validateSegment(label, s string) error {
 	if s == "" {
 		return fmt.Errorf("empty %s", label)
 	}
+	if strings.HasPrefix(s, "-") {
+		return fmt.Errorf("invalid %s %q: must not start with '-'", label, s)
+	}
 	if s == "." || s == ".." || strings.Contains(s, "..") {
 		return fmt.Errorf("invalid %s %q", label, s)
 	}
@@ -220,12 +223,38 @@ func validateBranch(s string) error {
 	if s == "" {
 		return errors.New("empty branch name")
 	}
+	if strings.HasPrefix(s, "-") {
+		return fmt.Errorf("invalid branch name %q: must not start with '-'", s)
+	}
 	if strings.HasPrefix(s, "/") || strings.HasSuffix(s, "/") || strings.Contains(s, "//") || strings.Contains(s, "..") {
 		return fmt.Errorf("invalid branch name %q", s)
 	}
 	for _, r := range s {
 		if r <= 0x20 || r == 0x7f || r == '\\' || r == '@' || r == ':' || r == '#' || r == '~' || r == '^' || r == '?' || r == '*' || r == '[' {
 			return fmt.Errorf("invalid character %q in branch %q", r, s)
+		}
+	}
+	return nil
+}
+
+func validatePath(s string) error {
+	if s == "" {
+		return errors.New("empty path after ':'")
+	}
+	if strings.HasPrefix(s, "/") || strings.HasPrefix(s, "\\") {
+		return fmt.Errorf("absolute path %q is not allowed", s)
+	}
+	if len(s) >= 2 && ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')) && s[1] == ':' {
+		return fmt.Errorf("absolute path %q is not allowed", s)
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("invalid character %q in path %q", r, s)
+		}
+	}
+	for _, seg := range strings.FieldsFunc(s, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if seg == ".." {
+			return fmt.Errorf("path traversal segment '..' not allowed in %q", s)
 		}
 	}
 	return nil

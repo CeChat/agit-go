@@ -306,12 +306,12 @@ func (r *Redactor) redactIPs(text string) (string, int) {
 }
 
 var (
-	prefixCGNAT  = netip.MustParsePrefix("100.64.0.0/10")
-	prefixDoc1   = netip.MustParsePrefix("192.0.2.0/24")
-	prefixDoc2   = netip.MustParsePrefix("198.51.100.0/24")
-	prefixDoc3   = netip.MustParsePrefix("203.0.113.0/24")
-	prefixThis   = netip.MustParsePrefix("0.0.0.0/8")
-	prefixBcast  = netip.MustParsePrefix("255.255.255.255/32")
+	prefixCGNAT = netip.MustParsePrefix("100.64.0.0/10")
+	prefixDoc1  = netip.MustParsePrefix("192.0.2.0/24")
+	prefixDoc2  = netip.MustParsePrefix("198.51.100.0/24")
+	prefixDoc3  = netip.MustParsePrefix("203.0.113.0/24")
+	prefixThis  = netip.MustParsePrefix("0.0.0.0/8")
+	prefixBcast = netip.MustParsePrefix("255.255.255.255/32")
 )
 
 func isNonPublicIPv4(addr netip.Addr) bool {

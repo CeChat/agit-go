@@ -231,8 +231,7 @@ func TestMainBinaryExitCodesPlainAndJSON(t *testing.T) {
 			if code != tc.wantCode.Int() {
 				t.Fatalf("json: expected exit %d (%s), got %d (stdout=%q)", tc.wantCode.Int(), tc.wantCode.String(), code, out)
 			}
-			// Note: `scan --fail --json` emits the scan result envelope before returning Policy error,
-			// which causes Execute() to emit a second error envelope. Decode the last JSON object.
+			// Every command (including `scan --fail --json`) must emit exactly one JSON envelope.
 			dec := json.NewDecoder(strings.NewReader(out))
 			var env ui.JSONEnvelope
 			var decoded int
@@ -244,14 +243,18 @@ func TestMainBinaryExitCodesPlainAndJSON(t *testing.T) {
 				env = cur
 				decoded++
 			}
-			if decoded == 0 {
-				t.Fatalf("expected JSON envelope in stdout, got %q", out)
+			if decoded != 1 {
+				t.Fatalf("expected exactly 1 JSON envelope in stdout, got %d:\n%s", decoded, out)
 			}
 			if env.Schema != ui.JSONSchemaName {
 				t.Errorf("expected schema %q, got %q", ui.JSONSchemaName, env.Schema)
 			}
-			if env.Command != "aggo" {
-				t.Errorf("expected command %q, got %q", "aggo", env.Command)
+			wantCmd := "aggo"
+			if tc.wantCode == exitcode.Policy {
+				wantCmd = "scan"
+			}
+			if env.Command != wantCmd {
+				t.Errorf("expected command %q, got %q", wantCmd, env.Command)
 			}
 			if env.OK {
 				t.Errorf("expected ok=false, got true")

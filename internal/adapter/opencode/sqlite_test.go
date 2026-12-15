@@ -288,7 +288,7 @@ if [ "$1" = "session" ] && [ "$2" = "list" ]; then
   printf '[{"id":"ses_cli_1","title":"CLI Exported","directory":"/tmp/cli-ws","time":{"created":1797326000000,"updated":1797326010000}}]\n'
   exit 0
 fi
-if [ "$1" = "export" ] && [ "$2" = "ses_cli_1" ]; then
+if [ "$1" = "export" ] && [ "$2" = "--" ] && [ "$3" = "ses_cli_1" ]; then
   printf 'Exporting session: ses_cli_1\n'
   printf '{"info":{"id":"ses_cli_1","title":"CLI Exported","directory":"/tmp/cli-ws"},"messages":[{"info":{"role":"user","time":{"created":1797326000000}},"parts":[{"type":"text","text":"run tests"}]},{"info":{"role":"assistant","time":{"created":1797326005000}},"parts":[{"type":"tool","tool":"bash","state":{"input":{"command":"pytest"},"error":"exit 1"}}]}]}\n'
   exit 0
@@ -336,5 +336,129 @@ exit 1
 	bannerSess, err := a.Parse(withBanner)
 	if err != nil || bannerSess.ID != "ses_banner_1" || len(bannerSess.Events) != 1 {
 		t.Fatalf("Parse with banner failed: sess=%+v err=%v", bannerSess, err)
+	}
+}
+
+func TestSQLitePathWithSpecialCharsAndSubSecondCacheRefresh(t *testing.T) {
+	pyBin, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not available in test environment")
+	}
+
+	tmp := t.TempDir()
+	xdgData := filepath.Join(tmp, "xdg?data#v1")
+	ocDir := filepath.Join(xdgData, "opencode")
+	if err := os.MkdirAll(ocDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(ocDir, "opencode.db")
+
+	setupScript := `import json, sqlite3, sys
+con = sqlite3.connect(sys.argv[1])
+con.executescript("""
+CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, slug TEXT, directory TEXT, title TEXT, version TEXT, time_created INTEGER, time_updated INTEGER);
+CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+""")
+con.execute("INSERT INTO session VALUES ('ses_uri_1','p','','s','/tmp/ws','Initial Title','1.19.6',1797327000000,1797327000100)")
+con.execute("INSERT INTO message VALUES ('m1','ses_uri_1',1797327000000,1797327000100,?)", (json.dumps({"role":"user","time":{"created":1797327000000}}),))
+con.execute("INSERT INTO part VALUES ('p1','m1','ses_uri_1',1797327000000,1797327000100,?)", (json.dumps({"type":"text","text":"hello special path"}),))
+con.commit()
+con.close()
+`
+	if out, err := exec.Command(pyBin, "-c", setupScript, dbPath).CombinedOutput(); err != nil {
+		t.Fatalf("create db: %v\n%s", err, out)
+	}
+
+	t.Setenv("XDG_DATA_HOME", xdgData)
+	a := New()
+	refs, err := a.Discover()
+	if err != nil || len(refs) != 1 {
+		t.Fatalf("Discover with ?/# in path failed: refs=%+v err=%v", refs, err)
+	}
+	if refs[0].ID != "ses_uri_1" || refs[0].Title != "Initial Title" {
+		t.Fatalf("unexpected ref: %+v", refs[0])
+	}
+
+	// Verify restrictive permissions on .aggo-cache dir (0700) and cache file (0600).
+	cacheDir := filepath.Join(ocDir, ".aggo-cache")
+	if st, err := os.Stat(cacheDir); err != nil {
+		t.Fatalf("Stat cacheDir: %v", err)
+	} else if perm := st.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("cacheDir perm = %o, want 0700", perm)
+	}
+	if st, err := os.Stat(refs[0].Path); err != nil {
+		t.Fatalf("Stat cache file: %v", err)
+	} else if perm := st.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("cache file perm = %o, want 0600", perm)
+	}
+
+	// Update time_updated by +200ms (< 1s) and verify cache refreshes instead of staying stale.
+	updateScript := `import json, sqlite3, sys
+con = sqlite3.connect(sys.argv[1])
+con.execute("UPDATE session SET title=?, time_updated=? WHERE id=?", ("Updated +200ms", 1797327000300, "ses_uri_1"))
+con.execute("INSERT INTO message VALUES ('m2','ses_uri_1',1797327000250,1797327000300,?)", (json.dumps({"role":"assistant","time":{"created":1797327000250}}),))
+con.execute("INSERT INTO part VALUES ('p2','m2','ses_uri_1',1797327000250,1797327000300,?)", (json.dumps({"type":"text","text":"sub-second update"}),))
+con.commit()
+con.close()
+`
+	if out, err := exec.Command(pyBin, "-c", updateScript, dbPath).CombinedOutput(); err != nil {
+		t.Fatalf("update db: %v\n%s", err, out)
+	}
+	refs2, err := a.Discover()
+	if err != nil || len(refs2) != 1 {
+		t.Fatalf("Discover after +200ms update failed: refs=%+v err=%v", refs2, err)
+	}
+	if refs2[0].Title != "Updated +200ms" {
+		t.Fatalf("cache did not refresh on +200ms update: title=%q", refs2[0].Title)
+	}
+	raw2, err := os.ReadFile(refs2[0].Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess2, err := a.Parse(raw2)
+	if err != nil || len(sess2.Events) != 2 {
+		t.Fatalf("expected 2 events after +200ms refresh, got %d (err=%v)", len(sess2.Events), err)
+	}
+}
+
+func TestExportViaSQLite3CLIHexBindingAndFlags(t *testing.T) {
+	tmp := t.TempDir()
+	fakeBin := filepath.Join(tmp, "sqlite3")
+	script := `#!/bin/sh
+if [ "$1" != "-readonly" ] || [ "$2" != "-json" ] || [ "$3" != "-cmd" ] || [ "$4" != ".timeout 5000" ] || [ "$5" != "--" ]; then
+  echo "bad flags: $*" >&2
+  exit 2
+fi
+sql="$7"
+case "$sql" in
+  *"FROM session WHERE id = CAST(X'2d7365732731' AS TEXT)"*)
+    printf '[{"id":"-ses'"'"'1","title":"HexBound","directory":"/tmp/hex","parent_id":"","version":"1.0","time_created":1000,"time_updated":2000}]
+'
+    ;;
+  *"FROM message WHERE session_id = CAST(X'2d7365732731' AS TEXT)"*)
+    printf '[]
+'
+    ;;
+  *"FROM part WHERE session_id = CAST(X'2d7365732731' AS TEXT)"*)
+    printf '[]
+'
+    ;;
+  *)
+    echo "unexpected sql: $sql" >&2
+    exit 3
+    ;;
+esac
+`
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	data, err := exportViaSQLite3CLI(fakeBin, "/tmp/fake.db", "-ses'1")
+	if err != nil {
+		t.Fatalf("exportViaSQLite3CLI: %v", err)
+	}
+	sess, err := New().Parse(data)
+	if err != nil || sess.ID != "-ses'1" || sess.Title != "HexBound" {
+		t.Fatalf("parsed hex-bound export = (%+v, %v)", sess, err)
 	}
 }
