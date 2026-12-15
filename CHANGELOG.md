@@ -5,6 +5,15 @@ All notable changes to **aggo** (`github.com/CeChat/agit-go`) will be documented
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.4] - 2026-12-15
+
+### Added
+- **Zero-CGO OpenCode SQLite (`opencode.db`) discovery & export**: Discover and cache sessions directly from `~/.local/share/opencode/opencode.db` with zero CGO and zero external Go dependencies (read-only `sqlite3` CLI / `python3` stdlib `sqlite3` / `opencode export` fallback), emitting compact single-line JSON exports compatible with layout v1 `SplitRecords`, plus `reasoning` block, `info.time.created` millisecond timestamp, and tool error parsing.
+- **OMP / Pi shared-environment disambiguation & round-trip test suite**: Disambiguate OMP vs Pi transcripts under shared `PI_CODING_AGENT_DIR` / `PI_CODING_AGENT_SESSION_DIR` via OMP record signatures (`isOMPRecordSignature`, `isUnderOMPHome`), add FIFO `toolCallId` pairing in `pi.Render()`, and add cross-runtime round-trip tests (`omp`, `pi`, `codex`, `claude-code`, `opencode`).
+
+### Changed
+- **Documentation sync**: Updated `README.md`, `AGENTS.md`, `agent.md`, and `docs/{architecture,commands,omp-guide}.md` to reflect layout v1, persistent Hub login with automatic token refresh, OMP v19.6.1 multi-agent support, and live verification across OMP, Pi, Codex, and OpenCode.
+
 ## [0.3.3] - 2026-12-15
 
 ### Added
