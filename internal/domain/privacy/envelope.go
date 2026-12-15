@@ -3,6 +3,7 @@
 package privacy
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -109,6 +110,16 @@ func EncryptEnvelope(plaintext, key, aad []byte) (*Envelope, error) {
 
 // DecryptEnvelope authenticates and decrypts an Envelope with key.
 func DecryptEnvelope(env *Envelope, key []byte) ([]byte, error) {
+	return decryptEnvelope(env, key, false, nil)
+}
+
+// DecryptEnvelopeWithAAD authenticates and decrypts an Envelope with key,
+// verifying that the envelope's AAD matches expectedAAD.
+func DecryptEnvelopeWithAAD(env *Envelope, key, expectedAAD []byte) ([]byte, error) {
+	return decryptEnvelope(env, key, true, expectedAAD)
+}
+
+func decryptEnvelope(env *Envelope, key []byte, checkAAD bool, expectedAAD []byte) ([]byte, error) {
 	if env == nil {
 		return nil, fmt.Errorf("%w: nil envelope", ErrInvalidEnvelope)
 	}
@@ -148,6 +159,9 @@ func DecryptEnvelope(env *Envelope, key []byte) ([]byte, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%w: invalid AAD", ErrInvalidEnvelope)
 		}
+	}
+	if checkAAD && !bytes.Equal(aad, expectedAAD) {
+		return nil, fmt.Errorf("%w: AAD mismatch", ErrDecryptFailed)
 	}
 
 	block, err := aes.NewCipher(key)

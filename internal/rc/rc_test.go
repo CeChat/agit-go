@@ -9,8 +9,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -29,28 +32,94 @@ func echoHarnessSpec() *HarnessSpec {
 
 func TestBuildHarnessSpecAllRuntimesAndOMP(t *testing.T) {
 	runtimes := []string{"claude-code", "codex", "opencode", "antigravity-cli", "pi", "omp"}
+	modes := []protocol.PermissionMode{
+		protocol.PermissionPlan,
+		protocol.PermissionDefault,
+		protocol.PermissionAcceptEdits,
+		protocol.PermissionAuto,
+		protocol.PermissionBypass,
+	}
+
+	// Exhaustive 6 runtimes x 5 permission modes matrix.
 	for _, rt := range runtimes {
-		spec, err := BuildHarnessSpec(HarnessLaunchOptions{
-			Runtime:        rt,
-			Cwd:            "/tmp/project",
-			SessionID:      "sess-123",
-			SessionPath:    "/tmp/sessions/sess-123.jsonl",
-			Resume:         true,
-			Model:          "claude-sonnet-4-5",
-			PermissionMode: protocol.PermissionAcceptEdits,
-		})
-		if err != nil {
-			t.Fatalf("BuildHarnessSpec(%s) failed: %v", rt, err)
-		}
-		if spec.Runtime != rt || spec.Binary == "" || len(spec.Args) == 0 {
-			t.Fatalf("unexpected spec for %s: %+v", rt, spec)
-		}
-		if !slices.Contains(spec.Env, SupervisedHookEnv) {
-			t.Fatalf("spec for %s missing %s", rt, SupervisedHookEnv)
+		for _, mode := range modes {
+			t.Run(rt+"/"+string(mode), func(t *testing.T) {
+				spec, err := BuildHarnessSpec(HarnessLaunchOptions{
+					Runtime:        rt,
+					Cwd:            "/tmp/project",
+					SessionID:      "sess-123",
+					SessionPath:    "/tmp/sessions/sess-123.jsonl",
+					Resume:         true,
+					Model:          "claude-sonnet-4-5",
+					PermissionMode: mode,
+					ExtraEnv:       []string{"FOO=bar"},
+				})
+				if err != nil {
+					t.Fatalf("BuildHarnessSpec(%s, %s) failed: %v", rt, mode, err)
+				}
+				if spec.Runtime != rt || spec.Binary == "" || len(spec.Args) == 0 {
+					t.Fatalf("unexpected spec for %s/%s: %+v", rt, mode, spec)
+				}
+				if spec.PermissionMode != mode {
+					t.Fatalf("spec.PermissionMode = %q, want %q", spec.PermissionMode, mode)
+				}
+				if !slices.Contains(spec.Env, SupervisedHookEnv) || !slices.Contains(spec.Env, "FOO=bar") {
+					t.Fatalf("spec for %s/%s missing expected env: %v", rt, mode, spec.Env)
+				}
+			})
 		}
 	}
 
-	// Detailed omp checks across permission modes and alias.
+	// Aliases and default empty permission mode.
+	aliases := map[string]string{
+		"claude":          "claude-code",
+		"openai-codex":    "codex",
+		"open-code":       "opencode",
+		"agy":             "antigravity-cli",
+		"pi-coding-agent": "pi",
+		"oh-my-pi":        "omp",
+	}
+	for alias, wantRT := range aliases {
+		spec, err := BuildHarnessSpec(HarnessLaunchOptions{Runtime: alias})
+		if err != nil {
+			t.Fatalf("BuildHarnessSpec(%s) failed: %v", alias, err)
+		}
+		if spec.Runtime != wantRT || spec.PermissionMode != protocol.PermissionDefault {
+			t.Fatalf("alias %s -> runtime=%q mode=%q, want %q/%q", alias, spec.Runtime, spec.PermissionMode, wantRT, protocol.PermissionDefault)
+		}
+	}
+
+	// claude-code --session-id (new) vs --resume (resume).
+	claudeNew, err := BuildHarnessSpec(HarnessLaunchOptions{
+		Runtime:   "claude-code",
+		SessionID: "sess-new",
+		Resume:    false,
+	})
+	if err != nil || !strings.Contains(strings.Join(claudeNew.Args, " "), "--session-id sess-new") {
+		t.Fatalf("expected --session-id sess-new, got args=%v err=%v", claudeNew, err)
+	}
+	claudeResume, err := BuildHarnessSpec(HarnessLaunchOptions{
+		Runtime:   "claude-code",
+		SessionID: "sess-res",
+		Resume:    true,
+	})
+	if err != nil || !strings.Contains(strings.Join(claudeResume.Args, " "), "--resume sess-res") {
+		t.Fatalf("expected --resume sess-res, got args=%v err=%v", claudeResume, err)
+	}
+
+	// pi and omp Resume with SessionID when SessionPath is empty.
+	for _, rt := range []string{"pi", "omp"} {
+		spec, err := BuildHarnessSpec(HarnessLaunchOptions{
+			Runtime:   rt,
+			SessionID: "sess-id-only",
+			Resume:    true,
+		})
+		if err != nil || !strings.Contains(strings.Join(spec.Args, " "), "--session sess-id-only") {
+			t.Fatalf("%s resume without SessionPath: got args=%v err=%v", rt, spec, err)
+		}
+	}
+
+	// Detailed omp checks across bypass & plan modes.
 	ompSpec, err := BuildHarnessSpec(HarnessLaunchOptions{
 		Runtime:        "oh-my-pi",
 		SessionPath:    "/var/tmp/omp-session.jsonl",
@@ -84,8 +153,12 @@ func TestBuildHarnessSpecAllRuntimesAndOMP(t *testing.T) {
 		t.Fatalf("expected read-only tools for omp plan mode, got %v", ompPlan.Args)
 	}
 
+	// Error cases: unsupported runtime & invalid permission mode.
 	if _, err := BuildHarnessSpec(HarnessLaunchOptions{Runtime: "unknown-agent"}); err == nil {
 		t.Fatal("expected error for unsupported runtime")
+	}
+	if _, err := BuildHarnessSpec(HarnessLaunchOptions{Runtime: "omp", PermissionMode: protocol.PermissionMode("bogus")}); err == nil {
+		t.Fatal("expected error for invalid permission mode")
 	}
 }
 
@@ -205,11 +278,168 @@ func TestSupervisorLifecycleAndPermissionGuards(t *testing.T) {
 	}
 }
 
+func TestSupervisorEdgeCasesAndConcurrency(t *testing.T) {
+	sup := NewSupervisor()
+	defer sup.StopAll()
+	ctx := context.Background()
+
+	// Auto-UUID when SessionID is empty (and empty Runtime in CommandOverride defaults to "omp").
+	autoInfo, err := sup.StartSession(ctx, StartSessionOptions{
+		CommandOverride: &HarnessSpec{
+			Binary: "/bin/sh",
+			Args:   []string{"-c", "while IFS= read -r line; do printf '%s\\n' \"$line\"; done"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartSession auto-UUID failed: %v", err)
+	}
+	if autoInfo.SessionID == "" || autoInfo.Runtime != "omp" {
+		t.Fatalf("unexpected auto session info: %+v", autoInfo)
+	}
+
+	// Duplicate SessionID error.
+	if _, err := sup.StartSession(ctx, StartSessionOptions{
+		SessionID:       autoInfo.SessionID,
+		CommandOverride: echoHarnessSpec(),
+	}); err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("expected duplicate session error, got %v", err)
+	}
+
+	// Invalid PermissionMode in StartSession and SetPermissionMode.
+	if _, err := sup.StartSession(ctx, StartSessionOptions{
+		PermissionMode:  protocol.PermissionMode("bogus"),
+		CommandOverride: echoHarnessSpec(),
+	}); err == nil {
+		t.Fatal("expected error for invalid permission mode in StartSession")
+	}
+	if _, err := sup.SetPermissionMode(autoInfo.SessionID, protocol.PermissionMode("bogus"), true); err == nil {
+		t.Fatal("expected error for invalid permission mode in SetPermissionMode")
+	}
+	if _, err := sup.SetPermissionMode("missing-id", protocol.PermissionPlan, true); !errors.Is(err, ErrSessionNotFound) {
+		t.Fatalf("expected ErrSessionNotFound, got %v", err)
+	}
+
+	// cmd.Start failure (nonexistent binary).
+	if _, err := sup.StartSession(ctx, StartSessionOptions{
+		SessionID: "bad-bin",
+		CommandOverride: &HarnessSpec{
+			Runtime: "omp",
+			Binary:  "/nonexistent/path/to/harness-binary",
+		},
+	}); err == nil || !strings.Contains(err.Error(), "start harness") {
+		t.Fatalf("expected cmd.Start failure, got %v", err)
+	}
+
+	// Unexpected non-zero exit -> SessionError.
+	errInfo, err := sup.StartSession(ctx, StartSessionOptions{
+		SessionID: "crash-sess",
+		CommandOverride: &HarnessSpec{
+			Runtime: "omp",
+			Binary:  "/bin/sh",
+			Args:    []string{"-c", "printf 'boom\\n' >&2; exit 2"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartSession crash-sess failed: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		snap, err := sup.GetSession(errInfo.SessionID)
+		if err != nil {
+			t.Fatalf("GetSession failed: %v", err)
+		}
+		if snap.State == protocol.SessionError {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for SessionError, last state=%q", snap.State)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// parseStreamLine: JSON IR (with and without timestamp), plain stdout, stderr.
+	evJSON := parseStreamLine(`{"kind":"tool_use","tool":"bash","timestamp":"2026-01-01T00:00:00Z"}`, false)
+	if evJSON.Kind != adapter.EventToolUse || evJSON.Tool != "bash" || evJSON.Timestamp != "2026-01-01T00:00:00Z" {
+		t.Fatalf("unexpected JSON IR parse: %+v", evJSON)
+	}
+	evJSONNoTS := parseStreamLine(`{"kind":"assistant_reply","text":"hi"}`, false)
+	if evJSONNoTS.Kind != adapter.EventAssistantReply || evJSONNoTS.Text != "hi" || evJSONNoTS.Timestamp == "" {
+		t.Fatalf("unexpected JSON IR without timestamp: %+v", evJSONNoTS)
+	}
+	evStderr := parseStreamLine(`{"kind":"assistant_reply","text":"err"}`, true)
+	if evStderr.Kind != adapter.EventOther {
+		t.Fatalf("expected stderr to map to EventOther, got %+v", evStderr)
+	}
+
+	// Slow-consumer 128-cap drop & session filtering in emit.
+	otherInfo, err := sup.StartSession(ctx, StartSessionOptions{
+		SessionID:       "other-sess",
+		CommandOverride: echoHarnessSpec(),
+	})
+	if err != nil {
+		t.Fatalf("StartSession other-sess failed: %v", err)
+	}
+	slowCh, unsubSlow, err := sup.Subscribe(autoInfo.SessionID)
+	if err != nil {
+		t.Fatalf("Subscribe slow failed: %v", err)
+	}
+	defer unsubSlow()
+	otherCh, unsubOther, err := sup.Subscribe(otherInfo.SessionID)
+	if err != nil {
+		t.Fatalf("Subscribe other failed: %v", err)
+	}
+	defer unsubOther()
+	allCh, unsubAll, err := sup.Subscribe("")
+	if err != nil {
+		t.Fatalf("Subscribe all failed: %v", err)
+	}
+	defer unsubAll()
+
+	sup.mu.RLock()
+	autoMS := sup.sessions[autoInfo.SessionID]
+	sup.mu.RUnlock()
+
+	for i := 0; i < 150; i++ {
+		sup.emit(autoMS, adapter.Event{Kind: adapter.EventAssistantReply, Text: "burst"})
+	}
+	if len(slowCh) != 128 {
+		t.Fatalf("expected slow consumer channel capped at 128, got %d", len(slowCh))
+	}
+	if len(otherCh) != 0 {
+		t.Fatalf("expected other-session subscriber to receive 0 events, got %d", len(otherCh))
+	}
+	if len(allCh) != 128 {
+		t.Fatalf("expected wildcard subscriber capped at 128, got %d", len(allCh))
+	}
+
+	// Concurrent SendInput and SetPermissionMode under -race.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, _ = sup.SendInput(autoInfo.SessionID, "concurrent-msg")
+		}()
+		go func(idx int) {
+			defer wg.Done()
+			mode := protocol.PermissionDefault
+			if idx%2 == 0 {
+				mode = protocol.PermissionPlan
+			}
+			_, _ = sup.SetPermissionMode(autoInfo.SessionID, mode, true)
+		}(i)
+	}
+	wg.Wait()
+}
+
 func TestDaemonHTTPAndWebSocketRPC(t *testing.T) {
 	t.Setenv("AGIT_HOME", t.TempDir())
 
 	sup := NewSupervisor()
 	d := NewDaemon(sup)
+	if d.Supervisor() != sup {
+		t.Fatal("Daemon.Supervisor() did not return underlying supervisor")
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -217,6 +447,11 @@ func TestDaemonHTTPAndWebSocketRPC(t *testing.T) {
 		t.Fatalf("Daemon.Start failed: %v", err)
 	}
 	defer d.Stop()
+
+	// Double-start error.
+	if err := d.Start(ctx, "127.0.0.1:0"); err == nil || !strings.Contains(err.Error(), "already running") {
+		t.Fatalf("expected double-start error, got %v", err)
+	}
 
 	// Verify PID/state file tracking.
 	if !IsRunning() {
@@ -229,7 +464,7 @@ func TestDaemonHTTPAndWebSocketRPC(t *testing.T) {
 
 	baseHTTP := "http://" + d.Addr()
 
-	// GET /health
+	// GET /health -> 200; POST /health -> 405.
 	resp, err := http.Get(baseHTTP + "/health")
 	if err != nil {
 		t.Fatalf("GET /health failed: %v", err)
@@ -241,6 +476,39 @@ func TestDaemonHTTPAndWebSocketRPC(t *testing.T) {
 	var health map[string]any
 	if err := json.NewDecoder(resp.Body).Decode(&health); err != nil || health["status"] != "ok" {
 		t.Fatalf("unexpected /health payload: %+v err=%v", health, err)
+	}
+
+	badHealthResp, err := http.Post(baseHTTP+"/health", "application/json", nil)
+	if err != nil {
+		t.Fatalf("POST /health failed: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, badHealthResp.Body)
+	_ = badHealthResp.Body.Close()
+	if badHealthResp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 on POST /health, got %d", badHealthResp.StatusCode)
+	}
+
+	// GET /rpc -> 405.
+	badRPCMethod, err := http.Get(baseHTTP + "/rpc")
+	if err != nil {
+		t.Fatalf("GET /rpc failed: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, badRPCMethod.Body)
+	_ = badRPCMethod.Body.Close()
+	if badRPCMethod.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 on GET /rpc, got %d", badRPCMethod.StatusCode)
+	}
+
+	// Malformed JSON on POST /rpc -> 400 and -32700.
+	badJSONResp, err := http.Post(baseHTTP+"/rpc", "application/json", strings.NewReader("{bad json"))
+	if err != nil {
+		t.Fatalf("POST /rpc bad json failed: %v", err)
+	}
+	var badFrame protocol.Frame
+	_ = json.NewDecoder(badJSONResp.Body).Decode(&badFrame)
+	_ = badJSONResp.Body.Close()
+	if badJSONResp.StatusCode != http.StatusBadRequest || badFrame.Error == nil || badFrame.Error.Code != -32700 {
+		t.Fatalf("expected 400/-32700 for malformed JSON, got status=%d frame=%+v", badJSONResp.StatusCode, badFrame)
 	}
 
 	// Start a supervised session directly (with echo command override) so we can exercise /rpc and /ws.
@@ -301,13 +569,27 @@ func TestDaemonHTTPAndWebSocketRPC(t *testing.T) {
 		t.Fatalf("expected -32003 owner error over /rpc, got %+v", permErrResp)
 	}
 
-	// Connect over /ws, subscribe, send input, and receive streamed TurnEvent frame.
+	// Connect over /ws, test missing session subscribe (-32004), then subscribe to real session.
 	wsURL := "ws://" + d.Addr() + "/ws"
 	wsConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
 	if err != nil {
 		t.Fatalf("ws dial failed: %v", err)
 	}
 	defer wsConn.Close()
+
+	missingSubParams, _ := json.Marshal(map[string]string{"session_id": "does-not-exist"})
+	if err := wsConn.WriteJSON(protocol.Frame{
+		Type:   "request",
+		ID:     "ws-sub-missing",
+		Method: "session.subscribe",
+		Params: missingSubParams,
+	}); err != nil {
+		t.Fatalf("ws write missing subscribe failed: %v", err)
+	}
+	var missingAck protocol.Frame
+	if err := wsConn.ReadJSON(&missingAck); err != nil || missingAck.Error == nil || missingAck.Error.Code != -32004 {
+		t.Fatalf("expected -32004 on missing session subscribe, got frame=%+v err=%v", missingAck, err)
+	}
 
 	subParams, _ := json.Marshal(map[string]string{"session_id": sess.SessionID})
 	if err := wsConn.WriteJSON(protocol.Frame{
@@ -352,6 +634,9 @@ func TestDaemonHTTPAndWebSocketRPC(t *testing.T) {
 		}
 	}
 
+	_ = wsConn.Close()
+	http.DefaultClient.CloseIdleConnections()
+
 	// Stop daemon and ensure state file is cleaned up.
 	if err := d.Stop(); err != nil {
 		t.Fatalf("Daemon.Stop failed: %v", err)
@@ -359,9 +644,137 @@ func TestDaemonHTTPAndWebSocketRPC(t *testing.T) {
 	if IsRunning() {
 		t.Fatal("expected IsRunning() == false after Daemon.Stop()")
 	}
+	// Idempotent Stop when not running.
+	if err := d.Stop(); err != nil {
+		t.Fatalf("second Daemon.Stop failed: %v", err)
+	}
 }
 
-func TestProxyWStoTCP(t *testing.T) {
+func TestDispatchRPCTable(t *testing.T) {
+	d := NewDaemon(nil)
+	defer d.Supervisor().StopAll()
+	ctx := context.Background()
+
+	// Seed one running session for get/list/set_permission/stop.
+	_, err := d.Supervisor().StartSession(ctx, StartSessionOptions{
+		SessionID:       "tbl-sess-1",
+		Runtime:         "omp",
+		PermissionMode:  protocol.PermissionDefault,
+		CommandOverride: echoHarnessSpec(),
+	})
+	if err != nil {
+		t.Fatalf("StartSession failed: %v", err)
+	}
+
+	// Provide a fake "omp" binary in PATH so session.start via RPC succeeds too.
+	fakeBinDir := t.TempDir()
+	fakeOMP := filepath.Join(fakeBinDir, "omp")
+	if err := os.WriteFile(fakeOMP, []byte("#!/bin/sh\nsleep 5\n"), 0o755); err != nil {
+		t.Fatalf("write fake omp: %v", err)
+	}
+	t.Setenv("PATH", fakeBinDir+":"+os.Getenv("PATH"))
+
+	tests := []struct {
+		name     string
+		method   string
+		params   string
+		wantCode int // 0 means expect success (Error == nil)
+	}{
+		{name: "health", method: "health", wantCode: 0},
+		{name: "session.list", method: "session.list", wantCode: 0},
+		{name: "session.get ok", method: "session.get", params: `{"session_id":"tbl-sess-1"}`, wantCode: 0},
+		{name: "session.get invalid params", method: "session.get", params: `{bad`, wantCode: -32602},
+		{name: "session.get not found", method: "session.get", params: `{"session_id":"nope"}`, wantCode: -32004},
+		{name: "session.start invalid params", method: "session.start", params: `{bad`, wantCode: -32602},
+		{name: "session.start bad runtime", method: "session.start", params: `{"runtime":"no-such-rt"}`, wantCode: -32000},
+		{name: "session.start ok", method: "session.start", params: `{"session_id":"rpc-started","runtime":"omp"}`, wantCode: 0},
+		{name: "session.input invalid params", method: "session.input", params: `{bad`, wantCode: -32602},
+		{name: "session.input not found", method: "session.input", params: `{"session_id":"nope","input":"hi"}`, wantCode: -32000},
+		{name: "session.set_permission invalid params", method: "session.set_permission", params: `{bad`, wantCode: -32602},
+		{name: "session.set_permission not found", method: "session.set_permission", params: `{"session_id":"nope","permission_mode":"plan","is_owner":true}`, wantCode: -32000},
+		{name: "session.set_permission ok", method: "session.set_permission", params: `{"session_id":"tbl-sess-1","permission_mode":"plan","is_owner":true}`, wantCode: 0},
+		{name: "session.stop invalid params", method: "session.stop", params: `{bad`, wantCode: -32602},
+		{name: "session.stop not found", method: "session.stop", params: `{"session_id":"nope"}`, wantCode: -32004},
+		{name: "session.stop ok", method: "session.stop", params: `{"session_id":"tbl-sess-1"}`, wantCode: 0},
+		{name: "unknown method", method: "no.such.method", wantCode: -32601},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := d.dispatchRPC(ctx, protocol.Frame{
+				Type:   "request",
+				ID:     "id-" + tc.name,
+				Method: tc.method,
+				Params: json.RawMessage(tc.params),
+			})
+			if tc.wantCode == 0 {
+				if resp.Error != nil {
+					t.Fatalf("expected success, got error: %+v", resp.Error)
+				}
+			} else {
+				if resp.Error == nil || resp.Error.Code != tc.wantCode {
+					t.Fatalf("expected error code %d, got %+v", tc.wantCode, resp.Error)
+				}
+			}
+		})
+	}
+}
+
+func TestDaemonDefaultAddrCtxCancelAndCorruptState(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("AGIT_HOME", tmp)
+
+	// Corrupt daemon.json -> ReadDaemonState error & IsRunning() == false.
+	statePath, err := DaemonStatePath()
+	if err != nil {
+		t.Fatalf("DaemonStatePath failed: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(statePath), 0o700); err != nil {
+		t.Fatalf("mkdir rc dir: %v", err)
+	}
+	if err := os.WriteFile(statePath, []byte(`{corrupt`), 0o600); err != nil {
+		t.Fatalf("write corrupt daemon.json: %v", err)
+	}
+	if _, err := ReadDaemonState(); err == nil {
+		t.Fatal("expected error for corrupt daemon.json")
+	}
+	if IsRunning() {
+		t.Fatal("expected IsRunning() == false for corrupt daemon.json")
+	}
+
+	// Stale daemon.json with non-existent PID -> IsRunning() == false.
+	stale := `{"pid":99999999,"addr":"127.0.0.1:9999","started_at":"2020-01-01T00:00:00Z"}`
+	if err := os.WriteFile(statePath, []byte(stale), 0o600); err != nil {
+		t.Fatalf("write stale daemon.json: %v", err)
+	}
+	if IsRunning() {
+		t.Fatal("expected IsRunning() == false for stale PID")
+	}
+
+	// Start with empty addr (defaults to 127.0.0.1:0) and auto-shutdown via context cancel.
+	d := NewDaemon(nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := d.Start(ctx, ""); err != nil {
+		t.Fatalf("Daemon.Start empty addr failed: %v", err)
+	}
+	if d.Addr() == "" {
+		t.Fatal("expected non-empty Addr() after default Start")
+	}
+	if !IsRunning() {
+		t.Fatal("expected IsRunning() == true")
+	}
+
+	cancel()
+	deadline := time.Now().Add(3 * time.Second)
+	for IsRunning() {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for context-cancel auto-shutdown")
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+}
+
+func TestProxyWStoTCPAndTunnelHelpers(t *testing.T) {
 	// Start a simple TCP echo server.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -411,5 +824,38 @@ func TestProxyWStoTCP(t *testing.T) {
 	}
 	if msgType != websocket.BinaryMessage || !bytes.Equal(got, payload) {
 		t.Fatalf("expected echoed %q, got type=%d data=%q", payload, msgType, got)
+	}
+
+	// TCP dial failure.
+	closedLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen temp tcp: %v", err)
+	}
+	deadAddr := closedLn.Addr().String()
+	_ = closedLn.Close()
+	if err := ProxyWStoTCP(context.Background(), nil, deadAddr); err == nil || !strings.Contains(err.Error(), "dial tcp") {
+		t.Fatalf("expected dial tcp failure, got %v", err)
+	}
+
+	// isNormalRelayClose variants.
+	closeTests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, true},
+		{"io.EOF", io.EOF, true},
+		{"net.ErrClosed", net.ErrClosed, true},
+		{"context.Canceled", context.Canceled, true},
+		{"ws CloseNormalClosure", &websocket.CloseError{Code: websocket.CloseNormalClosure}, true},
+		{"ws CloseGoingAway", &websocket.CloseError{Code: websocket.CloseGoingAway}, true},
+		{"ws CloseNoStatusReceived", &websocket.CloseError{Code: websocket.CloseNoStatusReceived}, true},
+		{"ws CloseInternalServerErr", &websocket.CloseError{Code: websocket.CloseInternalServerErr}, false},
+		{"generic error", errors.New("connection reset"), false},
+	}
+	for _, tc := range closeTests {
+		if got := isNormalRelayClose(tc.err); got != tc.want {
+			t.Errorf("isNormalRelayClose(%s) = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }

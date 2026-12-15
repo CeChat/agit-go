@@ -2,6 +2,7 @@ package all_test
 
 import (
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -128,7 +129,10 @@ func TestResumeCommandsShellSafe(t *testing.T) {
 
 	evilID := "sess'$(false)"
 	evilPrompt := "It's $HOME `false`"
-	for _, rt := range []string{"omp", "pi", "claude-code", "codex", "opencode", "gemini-cli", "antigravity-cli"} {
+	for _, rt := range []string{
+		"omp", "pi", "claude-code", "codex", "opencode", "gemini-cli", "antigravity-cli",
+		"hermes", "openclaw", "workbuddy",
+	} {
 		a, err := adapter.Get(rt)
 		if err != nil {
 			t.Fatalf("Get(%q): %v", rt, err)
@@ -151,5 +155,84 @@ func TestResumeCommandsShellSafe(t *testing.T) {
 		if !foundPrompt {
 			t.Fatalf("%s prompt did not survive shell quoting: args=%q", rt, args)
 		}
+	}
+}
+
+func TestAllAdaptersCrossAdapterContract(t *testing.T) {
+	all.RegisterAll()
+
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("OMP_PROFILE", "")
+	t.Setenv("OMP_SESSION_DIR", "")
+	t.Setenv("PI_CODING_AGENT_DIR", "")
+	t.Setenv("PI_CODING_AGENT_SESSION_DIR", "")
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("CODEX_HOME", "")
+	t.Setenv("XDG_DATA_HOME", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("GEMINI_HOME", "")
+
+	for _, r := range adapter.All() {
+		t.Run(r.ID, func(t *testing.T) {
+			a := r.Create()
+
+			// 1. Install(nil, nil, ...) must return an error and never panic.
+			if _, err := a.Install(nil, nil, "other", "/workspace"); err == nil {
+				t.Fatalf("%s: Install(nil, nil, ...) returned nil error", r.ID)
+			}
+
+			// 2. Install(nil, raw, "other", cwd) must never panic.
+			raw := []byte(`{"type":"user","content":"hello"}` + "\n")
+			func() {
+				defer func() {
+					if rec := recover(); rec != nil {
+						t.Fatalf("%s: Install(nil, raw, \"other\", cwd) panicked: %v", r.ID, rec)
+					}
+				}()
+				_, _ = a.Install(nil, raw, "other", "/workspace")
+			}()
+
+			// 3. Install with "../../escape" sessionID must keep output strictly inside target dir (within home).
+			escapeSess := &adapter.Session{
+				ID:      "../../escape",
+				Runtime: "other",
+				Cwd:     "/workspace",
+				Events: []adapter.Event{
+					{Kind: adapter.EventUserPrompt, Text: "hi"},
+				},
+			}
+			inst, err := a.Install(escapeSess, nil, "other", "/workspace")
+			if err != nil {
+				t.Fatalf("%s: Install(../../escape): %v", r.ID, err)
+			}
+			cleanPath := filepath.Clean(inst.Path)
+			rel, err := filepath.Rel(home, cleanPath)
+			if err != nil || strings.HasPrefix(rel, "..") {
+				t.Fatalf("%s: path traversal escaped home: path=%q home=%q rel=%q", r.ID, cleanPath, home, rel)
+			}
+			// Also ensure it did not escape its parent sessions directory into home root.
+			if filepath.Dir(cleanPath) == home {
+				t.Fatalf("%s: path traversal escaped into home root: %q", r.ID, cleanPath)
+			}
+
+			// 4. RecordClass on valid & malformed/nil records must never panic and return a valid class.
+			records := []map[string]any{
+				{"type": "user", "content": "hi"},
+				{"type": "session", "id": "s1"},
+				{"type": "usage", "tokens": 42},
+				{"type": 12345, "payload": "malformed"},
+				{},
+				nil,
+			}
+			for _, rec := range records {
+				cls := a.RecordClass(rec)
+				switch cls {
+				case adapter.RecordContent, adapter.RecordMetadata, adapter.RecordUnknown:
+				default:
+					t.Fatalf("%s: invalid RecordClass %q for %v", r.ID, cls, rec)
+				}
+			}
+		})
 	}
 }

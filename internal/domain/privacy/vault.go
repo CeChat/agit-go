@@ -26,7 +26,8 @@ const (
 	vaultKeyFileName  = "vault.key"
 	vaultFormatVer    = 1
 	vaultAAD          = "agit-secret-vault-v1"
-	pbkdf2Iterations  = 210_000
+	pbkdf2Iterations    = 210_000
+	minPBKDF2Iterations = 10_000
 	pbkdf2SaltSize    = 16
 	kdfDeviceKey      = "device-key"
 	kdfPBKDF2SHA256   = "pbkdf2-sha256"
@@ -144,8 +145,11 @@ func OpenVaultWithPassphrase(vaultPath, passphrase string) (*Vault, error) {
 		return nil, errors.New("privacy: invalid vault salt")
 	}
 	iters := disk.Iterations
-	if iters <= 0 {
+	if iters == 0 {
 		iters = pbkdf2Iterations
+	}
+	if iters < minPBKDF2Iterations {
+		return nil, fmt.Errorf("privacy: PBKDF2 iterations %d below minimum %d", iters, minPBKDF2Iterations)
 	}
 	key, err := pbkdf2.Key(sha256.New, passphrase, salt, iters, KeySize)
 	if err != nil {
@@ -311,7 +315,7 @@ func (v *Vault) decryptDiskLocked(disk *vaultDiskFormat) error {
 	if disk.Envelope == nil {
 		return errors.New("privacy: vault missing encrypted envelope")
 	}
-	plain, err := DecryptEnvelope(disk.Envelope, v.key)
+	plain, err := DecryptEnvelopeWithAAD(disk.Envelope, v.key, []byte(vaultAAD))
 	if err != nil {
 		return fmt.Errorf("privacy: failed to unlock vault: %w", err)
 	}

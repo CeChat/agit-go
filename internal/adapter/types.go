@@ -5,6 +5,7 @@ package adapter
 import (
 	"fmt"
 	"strings"
+	"sync"
 	"unicode/utf8"
 )
 
@@ -12,16 +13,16 @@ import (
 type EventKind string
 
 const (
-	EventUserPrompt      EventKind = "user_prompt"
+	EventUserPrompt       EventKind = "user_prompt"
 	EventUserInterjection EventKind = "user_interjection"
-	EventAssistantReply  EventKind = "assistant_reply"
-	EventToolUse         EventKind = "tool_use"
-	EventToolResult      EventKind = "tool_result"
-	EventFileEdit        EventKind = "file_edit"
-	EventCompactFiltered EventKind = "compact_filtered"
-	EventCompactSummary  EventKind = "compact_summary"
-	EventTurnEnd         EventKind = "turn_end"
-	EventOther           EventKind = "other"
+	EventAssistantReply   EventKind = "assistant_reply"
+	EventToolUse          EventKind = "tool_use"
+	EventToolResult       EventKind = "tool_result"
+	EventFileEdit         EventKind = "file_edit"
+	EventCompactFiltered  EventKind = "compact_filtered"
+	EventCompactSummary   EventKind = "compact_summary"
+	EventTurnEnd          EventKind = "turn_end"
+	EventOther            EventKind = "other"
 )
 
 // IsConversation reports whether an EventKind is conversational content
@@ -206,10 +207,15 @@ type RuntimeRegistration struct {
 	Create  func() Adapter
 }
 
-var registered []RuntimeRegistration
+var (
+	registryMu sync.RWMutex
+	registered []RuntimeRegistration
+)
 
 // Register adds a runtime adapter to the global registry.
 func Register(reg RuntimeRegistration) {
+	registryMu.Lock()
+	defer registryMu.Unlock()
 	for i := range registered {
 		if registered[i].ID == reg.ID {
 			registered[i] = reg
@@ -221,13 +227,14 @@ func Register(reg RuntimeRegistration) {
 
 // All returns all registered runtimes in registration order.
 func All() []RuntimeRegistration {
+	registryMu.RLock()
+	defer registryMu.RUnlock()
 	out := make([]RuntimeRegistration, len(registered))
 	copy(out, registered)
 	return out
 }
 
-// Normalize resolves a runtime name or alias to its canonical runtime ID.
-func Normalize(name string) (string, error) {
+func normalizeLocked(name string) (string, error) {
 	key := strings.ToLower(strings.TrimSpace(name))
 	for _, r := range registered {
 		if r.ID == key {
@@ -246,23 +253,40 @@ func Normalize(name string) (string, error) {
 	return "", fmt.Errorf("unknown runtime %q; registered: %s", name, strings.Join(ids, ", "))
 }
 
+// Normalize resolves a runtime name or alias to its canonical runtime ID.
+func Normalize(name string) (string, error) {
+	registryMu.RLock()
+	defer registryMu.RUnlock()
+	return normalizeLocked(name)
+}
+
 // Get returns a new Adapter instance for the named runtime or alias.
 func Get(name string) (Adapter, error) {
-	id, err := Normalize(name)
+	registryMu.RLock()
+	id, err := normalizeLocked(name)
 	if err != nil {
+		registryMu.RUnlock()
 		return nil, err
 	}
+	var create func() Adapter
 	for _, r := range registered {
 		if r.ID == id {
-			return r.Create(), nil
+			create = r.Create
+			break
 		}
+	}
+	registryMu.RUnlock()
+	if create != nil {
+		return create(), nil
 	}
 	return nil, fmt.Errorf("runtime %q not found", name)
 }
 
 // RuntimeLabel returns the human-readable label for a runtime ID or alias.
 func RuntimeLabel(name string) string {
-	id, err := Normalize(name)
+	registryMu.RLock()
+	defer registryMu.RUnlock()
+	id, err := normalizeLocked(name)
 	if err != nil {
 		return "agent"
 	}

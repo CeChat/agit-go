@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/CeChat/agit-go/internal/infra"
 )
@@ -54,8 +55,14 @@ func TestNewClientValidationAndDefault(t *testing.T) {
 	if _, err := NewClient("ftp://invalid.example.com"); err == nil {
 		t.Fatal("expected error for non-http scheme")
 	}
+	if _, err := NewClient("https://"); err == nil {
+		t.Fatal("expected error for hub URL missing host")
+	}
 	if _, err := NewClient("https://hub.example.com?foo=bar"); err == nil {
 		t.Fatal("expected error for hub URL with query")
+	}
+	if _, err := NewClient("https://hub.example.com#frag"); err == nil {
+		t.Fatal("expected error for hub URL with fragment")
 	}
 }
 
@@ -251,7 +258,7 @@ func TestRepoCRUDAndShareAndSearch(t *testing.T) {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/search":
 			q := r.URL.Query().Get("q")
 			limit := r.URL.Query().Get("limit")
-			if q != "omp rpc" || limit != "5" {
+			if q != "omp rpc" || (limit != "5" && limit != "20") {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
@@ -342,10 +349,13 @@ func TestRepoCRUDAndShareAndSearch(t *testing.T) {
 		t.Fatalf("RenameRepo failed: err=%v renamed=%+v", err, renamed)
 	}
 
-	// Search
+	// Search (explicit limit and default limit <= 0 -> 20)
 	hits, err := c.Search(ctx, "omp rpc", 5)
 	if err != nil || len(hits) != 1 || hits[0].SessionID != "sess-1" {
 		t.Fatalf("Search failed: err=%v hits=%+v", err, hits)
+	}
+	if hits, err := c.Search(ctx, "omp rpc", 0); err != nil || len(hits) != 1 {
+		t.Fatalf("Search(limit=0) failed: err=%v hits=%+v", err, hits)
 	}
 
 	// CreateShare
@@ -385,11 +395,35 @@ func TestGitHelpersAuthHeaders(t *testing.T) {
 	if err := c.Clone(ctx, "alice", "demo", filepath.Join(tmpDir, "dest")); err != nil {
 		t.Fatalf("Clone failed: %v", err)
 	}
-	if err := c.Fetch(ctx, tmpDir, "origin"); err != nil {
-		t.Fatalf("Fetch failed: %v", err)
+	// Empty remote defaults to "origin" in Fetch and Push.
+	if err := c.Fetch(ctx, tmpDir, ""); err != nil {
+		t.Fatalf("Fetch default origin failed: %v", err)
 	}
-	if err := c.Push(ctx, tmpDir, "origin", "HEAD:refs/heads/main"); err != nil {
-		t.Fatalf("Push failed: %v", err)
+	if err := c.Push(ctx, tmpDir, "", "HEAD:refs/heads/main"); err != nil {
+		t.Fatalf("Push default origin failed: %v", err)
+	}
+
+	// Also verify git helpers without credentials (SetCredential(nil)).
+	c.SetCredential(nil)
+	if c.Credential() != nil {
+		t.Fatal("expected Credential() == nil after SetCredential(nil)")
+	}
+	if err := c.Fetch(ctx, tmpDir, "upstream"); err != nil {
+		t.Fatalf("Fetch without cred failed: %v", err)
+	}
+
+	// Validation errors for git helpers.
+	if err := c.Clone(ctx, "", "demo", tmpDir); err == nil {
+		t.Fatal("expected error for empty owner in Clone")
+	}
+	if err := c.Clone(ctx, "alice", "demo", ""); err == nil {
+		t.Fatal("expected error for empty destDir in Clone")
+	}
+	if err := c.Fetch(ctx, "", "origin"); err == nil {
+		t.Fatal("expected error for empty repoDir in Fetch")
+	}
+	if err := c.Push(ctx, "", "origin", ""); err == nil {
+		t.Fatal("expected error for empty repoDir in Push")
 	}
 
 	raw, err := os.ReadFile(logFile)
@@ -397,21 +431,243 @@ func TestGitHelpersAuthHeaders(t *testing.T) {
 		t.Fatalf("read git log: %v", err)
 	}
 	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
-	if len(lines) != 3 {
-		t.Fatalf("expected 3 git invocations, got %d: %q", len(lines), string(raw))
+	if len(lines) != 4 {
+		t.Fatalf("expected 4 git invocations, got %d: %q", len(lines), string(raw))
 	}
-	for i, line := range lines {
-		if !strings.Contains(line, "-c http.extraHeader=Authorization: Bearer my-secret-token") {
-			t.Fatalf("invocation %d missing auth header: %q", i, line)
+	for i := 0; i < 3; i++ {
+		if !strings.Contains(lines[i], "-c http.extraHeader=Authorization: Bearer my-secret-token") {
+			t.Fatalf("invocation %d missing auth header: %q", i, lines[i])
 		}
 	}
 	if !strings.Contains(lines[0], "clone "+c.BaseURL()+"/alice/demo.git") {
 		t.Fatalf("unexpected clone args: %q", lines[0])
 	}
 	if !strings.Contains(lines[1], "fetch origin") {
-		t.Fatalf("unexpected fetch args: %q", lines[1])
+		t.Fatalf("unexpected fetch args (expected default origin): %q", lines[1])
 	}
 	if !strings.Contains(lines[2], "push origin HEAD:refs/heads/main") {
-		t.Fatalf("unexpected push args: %q", lines[2])
+		t.Fatalf("unexpected push args (expected default origin): %q", lines[2])
+	}
+	if strings.Contains(lines[3], "Authorization") || lines[3] != "fetch upstream" {
+		t.Fatalf("expected unauthenticated fetch upstream, got %q", lines[3])
+	}
+}
+
+func TestAPIErrorFormattingAndHelpers(t *testing.T) {
+	tests := []struct {
+		name string
+		err  *APIError
+		want string
+	}{
+		{
+			name: "404 with subject",
+			err:  &APIError{StatusCode: 404, Subject: "alice/repo", Hub: "https://hub.example.com"},
+			want: "repository alice/repo not found on https://hub.example.com (or private without access)",
+		},
+		{
+			name: "with kind and message",
+			err:  &APIError{StatusCode: 409, Kind: "conflict", Message: "already exists"},
+			want: "hub error (409 conflict): already exists",
+		},
+		{
+			name: "plain without kind",
+			err:  &APIError{StatusCode: 500, Message: "internal boom"},
+			want: "hub error (500): internal boom",
+		},
+		{
+			name: "empty message fallback",
+			err:  &APIError{StatusCode: 502, Message: "   "},
+			want: "hub error (502): hub returned HTTP 502",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.err.Error(); got != tc.want {
+				t.Errorf("APIError.Error() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	var nilErr *APIError
+	if nilErr.IsNotFound() || nilErr.IsUnauthorized() || nilErr.IsConflict() {
+		t.Fatal("nil *APIError predicates must return false")
+	}
+}
+
+func TestParseAPIErrorVariants(t *testing.T) {
+	c := &Client{baseURL: "https://hub.example.com"}
+
+	// JSON with "message" field (no "error" field).
+	e1 := c.parseAPIError(http.StatusBadRequest, []byte(`{"kind":"bad_request","message":"missing field"}`))
+	if e1.StatusCode != 400 || e1.Kind != "bad_request" || e1.Message != "missing field" {
+		t.Fatalf("unexpected parseAPIError for message field: %+v", e1)
+	}
+
+	// Non-JSON / HTML body.
+	e2 := c.parseAPIError(http.StatusBadGateway, []byte("<html>502 Bad Gateway</html>"))
+	if e2.StatusCode != 502 || e2.Kind != "" || e2.Message != "<html>502 Bad Gateway</html>" {
+		t.Fatalf("unexpected parseAPIError for HTML body: %+v", e2)
+	}
+
+	// Empty body falls back to http.StatusText.
+	e3 := c.parseAPIError(http.StatusServiceUnavailable, []byte("   "))
+	if e3.Message != http.StatusText(http.StatusServiceUnavailable) {
+		t.Fatalf("expected status text fallback, got %q", e3.Message)
+	}
+
+	// >64 KiB body is truncated to maxErrorBodyBytes.
+	oversized := []byte(strings.Repeat("x", maxErrorBodyBytes+512))
+	e4 := c.parseAPIError(http.StatusInternalServerError, oversized)
+	if len(e4.Message) != maxErrorBodyBytes {
+		t.Fatalf("expected truncated error body of %d bytes, got %d", maxErrorBodyBytes, len(e4.Message))
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestDoJSONErrorsAndSetHTTPClient(t *testing.T) {
+	// Bad JSON response body -> decode error.
+	c, srv := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{not valid json`))
+	}, "tok")
+
+	if _, err := c.WhoAmI(context.Background()); err == nil || !strings.Contains(err.Error(), "decode hub response") {
+		t.Fatalf("expected decode error for bad JSON, got %v", err)
+	}
+
+	// Endpoint without leading slash still builds valid URL.
+	if got := c.endpoint("api/ping"); got != srv.URL+"/api/ping" {
+		t.Fatalf("endpoint without slash = %q, want %q", got, srv.URL+"/api/ping")
+	}
+
+	// Request body marshal error.
+	if _, _, err := c.doJSON(context.Background(), http.MethodPost, "/api/test", make(chan int), nil, false); err == nil || !strings.Contains(err.Error(), "marshal request body") {
+		t.Fatalf("expected marshal error, got %v", err)
+	}
+
+	// Canceled context error.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := c.WhoAmI(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	// SetHTTPClient(nil) is a no-op; custom failing transport triggers transport error.
+	prevClient := c.httpClient
+	c.SetHTTPClient(nil)
+	if c.httpClient != prevClient {
+		t.Fatal("SetHTTPClient(nil) should not overwrite httpClient")
+	}
+	transportErr := errors.New("dial tcp refused")
+	c.SetHTTPClient(&http.Client{
+		Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, transportErr
+		}),
+	})
+	if _, err := c.WhoAmI(context.Background()); !errors.Is(err, transportErr) {
+		t.Fatalf("expected transport error, got %v", err)
+	}
+}
+
+func TestPollDeviceLoginEdgeCases(t *testing.T) {
+	var mode string
+	expTime := time.Date(2027, 1, 2, 3, 4, 5, 0, time.UTC)
+
+	c, _ := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch mode {
+		case "pending":
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "pending"})
+		case "missing_token":
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "complete"})
+		case "bad_json":
+			_, _ = w.Write([]byte(`{invalid`))
+		case "expires_at":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token": "tok-exp",
+				"username":     "bob",
+				"expires_at":   expTime.Format(time.RFC3339),
+			})
+		}
+	}, "")
+
+	ctx := context.Background()
+
+	// Empty deviceCode rejected.
+	if _, err := c.PollDeviceLogin(ctx, "   "); err == nil || !strings.Contains(err.Error(), "device code is required") {
+		t.Fatalf("expected error for empty deviceCode, got %v", err)
+	}
+
+	// status: "pending" -> ErrAuthorizationPending.
+	mode = "pending"
+	if _, err := c.PollDeviceLogin(ctx, "dev-1"); !errors.Is(err, ErrAuthorizationPending) {
+		t.Fatalf("expected ErrAuthorizationPending for status=pending, got %v", err)
+	}
+
+	// Missing access_token -> error.
+	mode = "missing_token"
+	if _, err := c.PollDeviceLogin(ctx, "dev-1"); err == nil || !strings.Contains(err.Error(), "missing access_token") {
+		t.Fatalf("expected missing access_token error, got %v", err)
+	}
+
+	// Invalid JSON -> decode error.
+	mode = "bad_json"
+	if _, err := c.PollDeviceLogin(ctx, "dev-1"); err == nil || !strings.Contains(err.Error(), "decode device login response") {
+		t.Fatalf("expected decode error, got %v", err)
+	}
+
+	// Explicit expires_at preserved.
+	mode = "expires_at"
+	cred, err := c.PollDeviceLogin(ctx, "dev-1")
+	if err != nil {
+		t.Fatalf("PollDeviceLogin(expires_at) failed: %v", err)
+	}
+	if cred.ExpiresAt == nil || !cred.ExpiresAt.Equal(expTime) {
+		t.Fatalf("expected ExpiresAt=%v, got %v", expTime, cred.ExpiresAt)
+	}
+}
+
+func TestValidateRepoCoordsAndInputValidation(t *testing.T) {
+	badPairs := [][2]string{
+		{"", "repo"},
+		{"owner", ""},
+		{"   ", "repo"},
+		{"a/b", "repo"},
+		{"owner", "a/b"},
+		{"a\\b", "repo"},
+		{"owner", "a\\b"},
+	}
+	for _, p := range badPairs {
+		if err := validateRepoCoords(p[0], p[1]); err == nil {
+			t.Errorf("validateRepoCoords(%q, %q) = nil, want error", p[0], p[1])
+		}
+	}
+
+	c, _ := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {}, "tok")
+	ctx := context.Background()
+
+	if _, err := c.CreateRepo(ctx, CreateRepoRequest{Name: "  "}); err == nil {
+		t.Fatal("expected error for empty repo name in CreateRepo")
+	}
+	if _, err := c.GetRepo(ctx, "a/b", "repo"); err == nil {
+		t.Fatal("expected error for slash in GetRepo")
+	}
+	if err := c.DeleteRepo(ctx, "", "repo"); err == nil {
+		t.Fatal("expected error for empty owner in DeleteRepo")
+	}
+	if _, err := c.RenameRepo(ctx, "a/b", "repo", "new"); err == nil {
+		t.Fatal("expected error for invalid coords in RenameRepo")
+	}
+	if _, err := c.RenameRepo(ctx, "alice", "repo", "  "); err == nil {
+		t.Fatal("expected error for empty newName in RenameRepo")
+	}
+	if err := c.SetVisibility(ctx, "alice", "a/b", "public"); err == nil {
+		t.Fatal("expected error for invalid coords in SetVisibility")
+	}
+	if _, err := c.CreateShare(ctx, ShareRequest{Owner: "", Repo: "repo"}); err == nil {
+		t.Fatal("expected error for invalid coords in CreateShare")
 	}
 }

@@ -19,6 +19,9 @@ func TestThemeEnvAndStyling(t *testing.T) {
 	if theme.Color {
 		t.Fatal("theme.Color should be false when NO_COLOR is set")
 	}
+	if DefaultTheme() == nil {
+		t.Fatal("DefaultTheme() returned nil")
+	}
 
 	t.Setenv("AGIT_QUIET", "1")
 	if !QuietEnabled() {
@@ -27,6 +30,10 @@ func TestThemeEnvAndStyling(t *testing.T) {
 	t.Setenv("AGIT_QUIET", "0")
 	if QuietEnabled() {
 		t.Fatal("QuietEnabled should be false when AGIT_QUIET=0")
+	}
+	t.Setenv("AGIT_QUIET", "false")
+	if QuietEnabled() {
+		t.Fatal("QuietEnabled should be false when AGIT_QUIET=false")
 	}
 
 	t.Setenv("LC_ALL", "en_US.UTF-8")
@@ -40,17 +47,49 @@ func TestThemeEnvAndStyling(t *testing.T) {
 		t.Fatal("UnicodeOK should be false for C locale")
 	}
 
-	// Verify colored vs plain styling
+	// Verify all colored vs plain styling helpers (OK, Transient, Selected, Tool, Dim, Bold, Warn, Err, Accent).
 	ct := ColorTheme()
 	pt := PlainTheme()
-	if !strings.Contains(ct.Accent("hi"), "\x1b[") {
-		t.Fatal("ColorTheme.Accent should emit ANSI sequence")
+	for _, pair := range []struct {
+		name string
+		got  string
+	}{
+		{"Accent", ct.Accent("hi")},
+		{"Dim", ct.Dim("hi")},
+		{"Bold", ct.Bold("hi")},
+		{"OK", ct.OK("hi")},
+		{"Warn", ct.Warn("hi")},
+		{"Err", ct.Err("hi")},
+		{"Tool", ct.Tool("hi")},
+		{"Transient", ct.Transient("hi")},
+		{"Selected", ct.Selected("hi")},
+	} {
+		if !strings.Contains(pair.got, "\x1b[") {
+			t.Errorf("ColorTheme.%s should emit ANSI sequence, got %q", pair.name, pair.got)
+		}
+		if StripANSI(pair.got) != "hi" {
+			t.Errorf("StripANSI(%s) = %q, want hi", pair.name, StripANSI(pair.got))
+		}
 	}
-	if StripANSI(ct.Accent("hi")) != "hi" {
-		t.Fatalf("StripANSI failed: got %q", StripANSI(ct.Accent("hi")))
+	if pt.Accent("hi") != "hi" || pt.OK("hi") != "hi" || pt.Transient("hi") != "hi" || pt.Selected("hi") != "hi" {
+		t.Fatal("PlainTheme helpers should not emit ANSI")
 	}
-	if pt.Accent("hi") != "hi" {
-		t.Fatalf("PlainTheme.Accent should not emit ANSI: got %q", pt.Accent("hi"))
+
+	// Non-quiet Info / Warning / Hint output (both Unicode and ASCII).
+	var nonQuiet bytes.Buffer
+	pt.Info(&nonQuiet, "routine info")
+	pt.Warning(&nonQuiet, "careful")
+	pt.Hint(&nonQuiet, "next step")
+	out := nonQuiet.String()
+	if !strings.Contains(out, "routine info") || !strings.Contains(out, "note careful") || !strings.Contains(out, "→ next step") {
+		t.Fatalf("unexpected non-quiet output: %q", out)
+	}
+
+	asciiTheme := &Theme{Unicode: false}
+	var asciiBuf bytes.Buffer
+	asciiTheme.Hint(&asciiBuf, "ascii step")
+	if !strings.Contains(asciiBuf.String(), "-> ascii step") {
+		t.Fatalf("expected ASCII arrow in Hint, got %q", asciiBuf.String())
 	}
 
 	// Verify Quiet suppresses Info/Warning/Hint but not Error
@@ -91,12 +130,53 @@ func TestDisplayWidthAndCJK(t *testing.T) {
 		{"\x1b[33mnever pushed\x1b[0m", 12},
 		{"\x1b[1m路径\x1b[0m", 4},
 		{"e\u0301", 1}, // e + combining acute accent
+		{"\x00\x07\x7f", 0},
 		{"", 0},
 	}
 	for _, tc := range tests {
 		if got := DisplayWidth(tc.in); got != tc.want {
 			t.Errorf("DisplayWidth(%q) = %d, want %d", tc.in, got, tc.want)
 		}
+	}
+
+	// Wide rune ranges across isWideRune branches.
+	wideRunes := []rune{
+		0x1100,  // Hangul Jamo
+		0x2329,  // Left-Pointing Angle Bracket
+		0x2e80,  // CJK Radicals
+		0x3042,  // Hiragana
+		0x3400,  // CJK Ext A
+		0x4e2d,  // CJK Unified
+		0xa960,  // Hangul Jamo Ext-A
+		0xac00,  // Hangul Syllable
+		0xf900,  // CJK Compat Ideograph
+		0xfe10,  // Vertical Forms
+		0xfe30,  // CJK Compat Forms
+		0xff01,  // Fullwidth
+		0xffe0,  // Fullwidth Symbol
+		0x1f600, // Emoji
+		0x1f680, // Transport Emoji
+		0x1f916, // Supplemental Pictograph
+		0x20000, // CJK Ext B
+	}
+	for _, r := range wideRunes {
+		if got := RuneWidth(r); got != 2 {
+			t.Errorf("RuneWidth(%U) = %d, want 2", r, got)
+		}
+	}
+
+	// TruncateWidth edge cases: 0, 1 (ASCII and wide rune), fitting string, and ellipsis.
+	if got := TruncateWidth("hello", 0); got != "" {
+		t.Fatalf("TruncateWidth(hello, 0) = %q, want empty", got)
+	}
+	if got := TruncateWidth("hello", 1); got != "h" {
+		t.Fatalf("TruncateWidth(hello, 1) = %q, want h", got)
+	}
+	if got := TruncateWidth("中文", 1); got != "." {
+		t.Fatalf("TruncateWidth(中文, 1) = %q, want .", got)
+	}
+	if got := TruncateWidth("hi", 10); got != "hi" {
+		t.Fatalf("TruncateWidth(hi, 10) = %q, want hi", got)
 	}
 
 	trunc := TruncateWidth("这是一个很长的中文标题", 9)
@@ -128,6 +208,34 @@ func TestTableBorderedAndPlain(t *testing.T) {
 		}
 	}
 
+	// SetBordered(true) on ASCII theme + RenderTo.
+	asciiTheme := &Theme{Unicode: false, IsTTY: false}
+	var asciiOut bytes.Buffer
+	if err := NewTable("K", "V").
+		SetTheme(asciiTheme).
+		SetBordered(true).
+		AddRow("a", "b").
+		RenderTo(&asciiOut); err != nil {
+		t.Fatalf("RenderTo failed: %v", err)
+	}
+	if !strings.Contains(asciiOut.String(), "+---+") || !strings.Contains(asciiOut.String(), "| a | b |") {
+		t.Fatalf("expected ASCII box chars, got:\n%s", asciiOut.String())
+	}
+
+	// SetBordered(false) on ColorTheme forces plain TSV.
+	tsv := NewTable("A", "B").SetTheme(ct).SetBordered(false).AddRow("1", "2").Render()
+	if tsv != "A\tB\n1\t2\n" {
+		t.Fatalf("expected forced plain TSV, got %q", tsv)
+	}
+
+	// Empty headers bordered table returns empty string; nil Theme falls back to PlainTheme.
+	if got := NewTable().SetBordered(true).Render(); got != "" {
+		t.Fatalf("expected empty string for empty bordered table, got %q", got)
+	}
+	if got := (&Table{Headers: []string{"X"}, Rows: [][]string{{"1"}}}).Render(); got != "X\n1\n" {
+		t.Fatalf("expected nil-theme table to render plain, got %q", got)
+	}
+
 	// Plain TSV mode
 	plainTbl := NewTable("AGENT", "SESSIONS").
 		SetTheme(PlainTheme()).
@@ -145,8 +253,8 @@ func TestTableBorderedAndPlain(t *testing.T) {
 		}
 	}
 
-	// KeyValues aligns wide CJK keys
-	kv := KeyValues(PlainTheme(), [][2]string{
+	// KeyValues aligns wide CJK keys (also test nil theme fallback).
+	kv := KeyValues(nil, [][2]string{
 		{"路径", "one"},
 		{"id", "two"},
 	})
@@ -162,6 +270,36 @@ func TestTableBorderedAndPlain(t *testing.T) {
 }
 
 func TestRenderTranscriptAndExportMarkdown(t *testing.T) {
+	// DefaultTranscriptOptions & nil session guards.
+	defOpts := DefaultTranscriptOptions()
+	if defOpts.Theme == nil || defOpts.MaxChars != 4000 || !defOpts.ShowHeader {
+		t.Fatalf("unexpected DefaultTranscriptOptions: %+v", defOpts)
+	}
+	if got := ActivitySummary(nil); got != "" {
+		t.Fatalf("ActivitySummary(nil) = %q, want empty", got)
+	}
+	var nilBuf bytes.Buffer
+	if err := RenderTranscript(&nilBuf, nil, defOpts); err == nil {
+		t.Fatal("expected error for RenderTranscript(nil)")
+	}
+	if got := ExportMarkdown(nil); got != "" {
+		t.Fatalf("ExportMarkdown(nil) = %q, want empty", got)
+	}
+
+	// clipRunes edge cases.
+	if got := clipRunes("abcdef", 0); got != "abcdef" {
+		t.Fatalf("clipRunes(0) = %q", got)
+	}
+	if got := clipRunes("abc", 5); got != "abc" {
+		t.Fatalf("clipRunes(5) = %q", got)
+	}
+	if got := clipRunes("中文测试", 1); got != "中" {
+		t.Fatalf("clipRunes(1) = %q, want 中", got)
+	}
+	if got := clipRunes("中文测试", 3); got != "中文…" {
+		t.Fatalf("clipRunes(3) = %q, want 中文…", got)
+	}
+
 	sess := &adapter.Session{
 		ID:      "sess-12345678",
 		Runtime: "omp",
@@ -170,11 +308,15 @@ func TestRenderTranscriptAndExportMarkdown(t *testing.T) {
 		Model:   "claude-sonnet",
 		Events: []adapter.Event{
 			{Kind: adapter.EventUserPrompt, Text: "Please build internal/ui", Timestamp: "2026-12-14T10:00:00Z"},
+			{Kind: adapter.EventUserPrompt, Text: "   "}, // skipped empty prompt
 			{Kind: adapter.EventToolUse, Tool: "bash"},
+			{Kind: adapter.EventToolUse, Tool: ""}, // defaults to "tool"
 			{Kind: adapter.EventToolResult, Text: "ok\nline2\nline3"},
+			{Kind: adapter.EventToolResult, Text: "   "}, // empty tool output
 			{Kind: adapter.EventFileEdit, Paths: []string{"internal/ui/theme.go"}},
-			{Kind: adapter.EventUserInterjection, Text: "Make sure CJK works"},
-			{Kind: adapter.EventAssistantReply, Text: "Done implementing UI."},
+			{Kind: adapter.EventFileEdit, Text: "fallback.go"},
+			{Kind: adapter.EventUserInterjection, Text: "Make sure CJK works", Timestamp: "2026-12-14T10:01:00Z"},
+			{Kind: adapter.EventAssistantReply, Text: "Done implementing UI.", Timestamp: "2026-12-14T10:02:00Z"},
 			{Kind: adapter.EventCompactFiltered},
 			{Kind: adapter.EventCompactSummary},
 			{Kind: adapter.EventOther, Text: "internal hidden note"},
@@ -201,8 +343,10 @@ func TestRenderTranscriptAndExportMarkdown(t *testing.T) {
 		"you 2026-12-14T10:00:00Z",
 		"Please build internal/ui",
 		"call: bash",
+		"call: tool",
 		"output (14 chars) ok",
 		"edit internal/ui/theme.go",
+		"edit fallback.go",
 		"you (mid-turn)",
 		"Make sure CJK works",
 		"agent",
@@ -216,6 +360,19 @@ func TestRenderTranscriptAndExportMarkdown(t *testing.T) {
 	}
 	if strings.Contains(plain, "internal hidden note") {
 		t.Errorf("EventOther must not be rendered:\n%s", plain)
+	}
+
+	// IncludeToolOutput: true renders full multiline tool output.
+	var fullOutBuf bytes.Buffer
+	if err := RenderTranscript(&fullOutBuf, sess, TranscriptOptions{
+		Theme:             PlainTheme(),
+		MaxChars:          100,
+		IncludeToolOutput: true,
+	}); err != nil {
+		t.Fatalf("RenderTranscript IncludeToolOutput failed: %v", err)
+	}
+	if !strings.Contains(fullOutBuf.String(), "output:\n    ok\n    line2\n    line3") {
+		t.Fatalf("expected full tool output lines, got:\n%s", fullOutBuf.String())
 	}
 
 	// Colored TTY mode
@@ -239,9 +396,11 @@ func TestRenderTranscriptAndExportMarkdown(t *testing.T) {
 		"- **Runtime**: `omp`",
 		"## User (2026-12-14T10:00:00Z)",
 		"> **Tool call**: `bash`",
+		"> **Tool call**: `tool`",
 		"> **File edit**: `internal/ui/theme.go`",
-		"## User (mid-turn)",
-		"## Assistant",
+		"> **File edit**: `fallback.go`",
+		"## User (mid-turn) (2026-12-14T10:01:00Z)",
+		"## Assistant (2026-12-14T10:02:00Z)",
 		"*Context compaction (user input preserved verbatim)*",
 	} {
 		if !strings.Contains(md, want) {
@@ -252,12 +411,17 @@ func TestRenderTranscriptAndExportMarkdown(t *testing.T) {
 		t.Errorf("markdown export should skip EventOther:\n%s", md)
 	}
 
-	// Timeline rendering
+	// ExportMarkdown with empty Title and ID uses default heading.
+	if got := ExportMarkdown(&adapter.Session{}); !strings.HasPrefix(got, "# Session Transcript\n") {
+		t.Fatalf("expected default markdown heading, got %q", got)
+	}
+
+	// Timeline rendering (including nil theme fallback).
 	var tlBuf bytes.Buffer
 	err = RenderTimeline(&tlBuf, []TimelineEntry{
 		{ID: "abcdef123456", Runtime: "omp", When: "2m ago", Gist: "Fix CJK alignment", Activity: ActivitySummary(sess), Latest: true, Revisions: 2},
 		{ID: "987654321000", Runtime: "codex", When: "1h ago", Repo: "/repo/agit-go"},
-	}, PlainTheme())
+	}, nil)
 	if err != nil {
 		t.Fatalf("RenderTimeline failed: %v", err)
 	}
@@ -314,6 +478,10 @@ func TestPromptHelpers(t *testing.T) {
 	if !Confirm(strings.NewReader("maybe\nyes\n"), &out, "Continue?", false) {
 		t.Fatal("expected retry then true for 'yes'")
 	}
+	// Invalid input followed immediately by EOF returns defaultYes.
+	if !Confirm(strings.NewReader("invalid-no-newline"), &out, "Continue?", true) {
+		t.Fatal("expected defaultYes=true on invalid input + EOF")
+	}
 
 	opts := []string{"omp", "claude-code", "codex"}
 	idx, err := SelectOption(strings.NewReader("2\n"), &out, "Pick runtime:", opts, 0)
@@ -327,6 +495,19 @@ func TestPromptHelpers(t *testing.T) {
 	idx, err = SelectOption(strings.NewReader("codex\n"), &out, "Pick runtime:", opts, -1)
 	if err != nil || idx != 2 {
 		t.Fatalf("SelectOption(name) = (%d, %v), want (2, nil)", idx, err)
+	}
+	// Retry on empty line (no default) and invalid input, then succeed.
+	idx, err = SelectOption(strings.NewReader("\n99\n1\n"), &out, "Pick runtime:", opts, -1)
+	if err != nil || idx != 0 {
+		t.Fatalf("SelectOption(retry) = (%d, %v), want (0, nil)", idx, err)
+	}
+	// EOF with no default returns error.
+	if _, err := SelectOption(strings.NewReader(""), &out, "Pick runtime:", opts, -1); err == nil {
+		t.Fatal("expected error on EOF with no default")
+	}
+	// Invalid input with immediate EOF returns error.
+	if _, err := SelectOption(strings.NewReader("bogus"), &out, "Pick runtime:", opts, -1); err == nil {
+		t.Fatal("expected error on invalid selection + EOF")
 	}
 	if _, err := SelectOption(strings.NewReader("1\n"), &out, "Empty:", nil, 0); err == nil {
 		t.Fatal("expected error for empty options")

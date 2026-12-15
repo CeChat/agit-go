@@ -27,9 +27,6 @@ func runExtraCLI(t *testing.T, args ...string) (string, string, error) {
 		In:     strings.NewReader(""),
 	}
 	root := NewRootCmd(app)
-	addRunSwitchCommands(root, app)
-	addViewContextCommands(root, app)
-	addAnalyticsOpsCommands(root, app)
 	root.SetArgs(args)
 	err := root.Execute()
 	return out.String(), errOut.String(), err

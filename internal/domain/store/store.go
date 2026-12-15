@@ -141,6 +141,9 @@ func (s *Store) FindByPath(nativePath string) (*Link, error) {
 		return nil, err
 	}
 	for i := range data.Links {
+		if strings.TrimSpace(data.Links[i].NativePath) == "" {
+			continue
+		}
 		if filepath.Clean(data.Links[i].NativePath) == clean {
 			cp := data.Links[i]
 			return &cp, nil

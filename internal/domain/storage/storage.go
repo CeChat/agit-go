@@ -201,6 +201,9 @@ func ReadSession(repoDir string) (*adapter.Session, *meta.SessionMeta, []byte, e
 	events := make([]adapter.Event, 0, len(manifest.EventHashes))
 
 	for i, h := range manifest.EventHashes {
+		if !isValidSHA256Hex(h) {
+			return nil, nil, nil, fmt.Errorf("invalid event %d hash %q: must be 64-char lowercase hex", i, h)
+		}
 		if cached, ok := cache[h]; ok {
 			events = append(events, cached)
 			continue
@@ -225,6 +228,12 @@ func ReadSession(repoDir string) (*adapter.Session, *meta.SessionMeta, []byte, e
 	var raw []byte
 	rawBytes, err := os.ReadFile(filepath.Join(sessionDir, RawFileName))
 	if err == nil {
+		if manifest.RawSHA256 != "" {
+			actualRawHash := transcript.HashBytes(rawBytes)
+			if actualRawHash != manifest.RawSHA256 {
+				return nil, nil, nil, fmt.Errorf("raw.jsonl hash mismatch: expected %s, got %s", manifest.RawSHA256, actualRawHash)
+			}
+		}
 		raw = rawBytes
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, nil, nil, fmt.Errorf("read raw.jsonl: %w", err)
@@ -283,4 +292,17 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	}
 	cleanup = false
 	return nil
+}
+
+func isValidSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }

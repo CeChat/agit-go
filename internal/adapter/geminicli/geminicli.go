@@ -99,10 +99,12 @@ func (a *Adapter) Discover() ([]adapter.SessionRef, error) {
 	var refs []adapter.SessionRef
 	seen := make(map[string]struct{})
 
-	for _, sub := range []string{filepath.Join(root, "tmp"), filepath.Join(root, "sessions")} {
+	for _, subName := range []string{"tmp", "sessions"} {
+		sub := filepath.Join(root, subName)
 		if _, err := os.Stat(sub); errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
+		isTmpDir := subName == "tmp"
 		_ = filepath.WalkDir(sub, func(path string, d fs.DirEntry, err error) error {
 			if err != nil || d.IsDir() {
 				return nil
@@ -111,7 +113,7 @@ func (a *Adapter) Discover() ([]adapter.SessionRef, error) {
 			if !strings.HasSuffix(name, ".json") && !strings.HasSuffix(name, ".jsonl") {
 				return nil
 			}
-			if strings.Contains(sub, string(filepath.Separator)+"tmp") && !strings.HasPrefix(name, "session-") {
+			if isTmpDir && !strings.HasPrefix(name, "session-") {
 				return nil
 			}
 			abs, err := filepath.Abs(path)
@@ -357,8 +359,23 @@ func (a *Adapter) Install(session *adapter.Session, raw []byte, sourceRuntime st
 	if sourceRuntime == RuntimeID && len(raw) > 0 {
 		data = raw
 	} else {
-		cloned := *session
-		cloned.ID = id
+		toRender := session
+		if toRender == nil {
+			parsed, err := a.Parse(raw)
+			if err != nil {
+				return nil, err
+			}
+			toRender = parsed
+		}
+		cloned := *toRender
+		if session == nil && cloned.ID != "" {
+			id = cloned.ID
+		} else {
+			cloned.ID = id
+		}
+		if targetCwd == "" && cloned.Cwd != "" {
+			targetCwd = cloned.Cwd
+		}
 		if cloned.Cwd == "" {
 			cloned.Cwd = targetCwd
 		}
@@ -368,7 +385,7 @@ func (a *Adapter) Install(session *adapter.Session, raw []byte, sourceRuntime st
 		}
 	}
 
-	outPath := filepath.Join(dir, fmt.Sprintf("session-%s.json", id))
+	outPath := filepath.Join(dir, fmt.Sprintf("session-%s.json", sanitizeFilenameID(id)))
 	if err := os.WriteFile(outPath, data, 0o644); err != nil {
 		return nil, err
 	}
@@ -431,4 +448,24 @@ func truncateRunes(s string, max int) string {
 	}
 	r := []rune(s)
 	return string(r[:max-1]) + "…"
+}
+
+func sanitizeFilenameID(id string) string {
+	var b strings.Builder
+	for _, r := range id {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	s := b.String()
+	for strings.Contains(s, "..") {
+		s = strings.ReplaceAll(s, "..", "-")
+	}
+	s = strings.Trim(s, ".")
+	if s == "" {
+		return "session"
+	}
+	return s
 }

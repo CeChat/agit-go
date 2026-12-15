@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"strings"
 	"sync"
 	"testing"
@@ -174,4 +175,153 @@ func TestServerConcurrentAccess(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestServerDefaultsAndRegisterToolValidation(t *testing.T) {
+	srv := NewServer("", "")
+	if srv.name != "agit" || srv.version != "0.1.0" {
+		t.Fatalf("NewServer(\"\", \"\") got name=%q version=%q, want agit / 0.1.0", srv.name, srv.version)
+	}
+
+	// Empty name or nil handler should be ignored.
+	srv.RegisterTool(ToolDef{Name: "", Description: "no name"}, func(ctx context.Context, args json.RawMessage) (ToolResult, error) {
+		return TextResult("x"), nil
+	})
+	srv.RegisterTool(ToolDef{Name: "nil_handler", Description: "nil"}, nil)
+	if got := srv.Tools(); len(got) != 0 {
+		t.Fatalf("expected 0 registered tools, got %d", len(got))
+	}
+
+	// Registering same name twice replaces handler without duplicating in order.
+	srv.RegisterTool(ToolDef{Name: "t1", Description: "v1"}, func(ctx context.Context, args json.RawMessage) (ToolResult, error) {
+		return TextResult("v1"), nil
+	})
+	srv.RegisterTool(ToolDef{Name: "t2", Description: "v1"}, func(ctx context.Context, args json.RawMessage) (ToolResult, error) {
+		return TextResult("t2"), nil
+	})
+	srv.RegisterTool(ToolDef{Name: "t1", Description: "v2"}, func(ctx context.Context, args json.RawMessage) (ToolResult, error) {
+		return TextResult("v2"), nil
+	})
+	tools := srv.Tools()
+	if len(tools) != 2 || tools[0].Name != "t1" || tools[0].Description != "v2" || tools[1].Name != "t2" {
+		t.Fatalf("unexpected tools after replacement: %+v", tools)
+	}
+}
+
+func TestHandleRequestEdgeCases(t *testing.T) {
+	srv := NewServer("agit", "1.0")
+	srv.RegisterTool(ToolDef{Name: "nil_content"}, func(ctx context.Context, args json.RawMessage) (ToolResult, error) {
+		return ToolResult{Content: nil}, nil
+	})
+
+	// Missing method with ID -> -32600 (ErrCodeInvalidRequest).
+	raw, ok := srv.HandleRequest(context.Background(), []byte(`{"jsonrpc":"2.0","id":10}`))
+	if !ok {
+		t.Fatal("expected response for request with ID and missing method")
+	}
+	var resp Response
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	if resp.Error == nil || resp.Error.Code != ErrCodeInvalidRequest {
+		t.Fatalf("expected ErrCodeInvalidRequest (-32600), got %+v", resp.Error)
+	}
+
+	// Missing method without ID -> notification dropped (nil, false).
+	if raw, ok := srv.HandleRequest(context.Background(), []byte(`{"jsonrpc":"2.0"}`)); ok || raw != nil {
+		t.Fatalf("expected missing-method notification to be dropped, got (%q, %v)", string(raw), ok)
+	}
+
+	// Invalid / empty tools/call params -> -32602.
+	invalidCalls := []string{
+		`{"jsonrpc":"2.0","id":11,"method":"tools/call"}`,
+		`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":"not-an-object"}`,
+		`{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":""}}`,
+	}
+	for _, tc := range invalidCalls {
+		raw, ok := srv.HandleRequest(context.Background(), []byte(tc))
+		if !ok {
+			t.Fatalf("expected response for %s", tc)
+		}
+		var r Response
+		if err := json.Unmarshal(raw, &r); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if r.Error == nil || r.Error.Code != ErrCodeInvalidParams {
+			t.Fatalf("for %s: expected ErrCodeInvalidParams (-32602), got %+v", tc, r.Error)
+		}
+	}
+
+	// nil Content slice normalized to [] in JSON.
+	raw, ok = srv.HandleRequest(context.Background(), []byte(`{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"nil_content"}}`))
+	if !ok {
+		t.Fatal("expected response for nil_content tool")
+	}
+	if !strings.Contains(string(raw), `"content":[]`) {
+		t.Fatalf("expected nil Content normalized to [], got %s", string(raw))
+	}
+}
+
+func TestJSONResultAndMarshalResponseFallback(t *testing.T) {
+	// Unmarshalable value in JSONResult -> ErrorResult.
+	res := JSONResult(make(chan int))
+	if !res.IsError || len(res.Content) != 1 || !strings.Contains(res.Content[0].Text, "failed to encode tool result") {
+		t.Fatalf("expected ErrorResult for unmarshalable value, got %+v", res)
+	}
+
+	// Unmarshalable Response in marshalResponse -> fallback -32603.
+	id := json.RawMessage(`42`)
+	raw := marshalResponse(Response{
+		JSONRPC: "2.0",
+		ID:      &id,
+		Result:  make(chan int),
+	})
+	var fallback Response
+	if err := json.Unmarshal(raw, &fallback); err != nil {
+		t.Fatalf("unmarshal fallback: %v", err)
+	}
+	if fallback.Error == nil || fallback.Error.Code != ErrCodeInternalError {
+		t.Fatalf("expected ErrCodeInternalError (-32603), got %+v", fallback.Error)
+	}
+}
+
+type errReader struct{ err error }
+
+func (e errReader) Read([]byte) (int, error) { return 0, e.err }
+
+type errWriter struct{ err error }
+
+func (e errWriter) Write([]byte) (int, error) { return 0, e.err }
+
+func TestServeCtxCancelAndIOErrors(t *testing.T) {
+	srv := NewServer("agit", "1.0")
+
+	// Pre-canceled context returns ctx.Err().
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var buf bytes.Buffer
+	if err := srv.Serve(ctx, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`+"\n"), &buf); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	// Read error (non-EOF) is returned.
+	readBoom := errors.New("read boom")
+	if err := srv.Serve(context.Background(), errReader{err: readBoom}, &buf); !errors.Is(err, readBoom) {
+		t.Fatalf("expected read error, got %v", err)
+	}
+
+	// Write error is returned.
+	writeBoom := errors.New("write boom")
+	if err := srv.Serve(context.Background(), strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`+"\n"), errWriter{err: writeBoom}); !errors.Is(err, writeBoom) {
+		t.Fatalf("expected write error, got %v", err)
+	}
+
+	// Clean EOF without trailing newline still processes request.
+	buf.Reset()
+	if err := srv.Serve(context.Background(), io.NopCloser(strings.NewReader(`{"jsonrpc":"2.0","id":9,"method":"ping"}`)), &buf); err != nil {
+		t.Fatalf("Serve without trailing newline failed: %v", err)
+	}
+	if !strings.Contains(buf.String(), `"id":9`) {
+		t.Fatalf("expected ping response for id 9, got %q", buf.String())
+	}
 }

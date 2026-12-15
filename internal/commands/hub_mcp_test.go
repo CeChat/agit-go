@@ -28,7 +28,6 @@ func runExtendedCLI(t *testing.T, stdin string, args ...string) (string, string,
 		In:     strings.NewReader(stdin),
 	}
 	root := NewRootCmd(app)
-	addHubCollabCommands(root, app)
 	root.SetArgs(args)
 	err := root.Execute()
 	return out.String(), errOut.String(), err

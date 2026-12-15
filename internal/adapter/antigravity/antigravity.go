@@ -268,11 +268,78 @@ func locateIn(a adapter.Adapter, runtimeID, sessionID string) (string, error) {
 	return "", fmt.Errorf("%s: session %q not found: %w", runtimeID, sessionID, fs.ErrNotExist)
 }
 
+func applyRecord(sess *adapter.Session, rec map[string]any, lineNum int) {
+	if sess.ID == "" {
+		sess.ID = firstNonEmpty(strVal(rec["sessionId"]), strVal(rec["id"]))
+	}
+	if sess.Cwd == "" {
+		sess.Cwd = strVal(rec["cwd"])
+	}
+	if sess.Title == "" {
+		sess.Title = strVal(rec["title"])
+	}
+	ts := strVal(rec["timestamp"])
+	var ln *int
+	if lineNum > 0 {
+		v := lineNum
+		ln = &v
+	}
+	role := firstNonEmpty(strVal(rec["role"]), strVal(rec["type"]), strVal(rec["kind"]))
+	txt := firstNonEmpty(strVal(rec["text"]), strVal(rec["content"]))
+
+	switch role {
+	case "user", "user_prompt":
+		if txt != "" {
+			sess.Events = append(sess.Events, adapter.Event{Kind: adapter.EventUserPrompt, Text: txt, Timestamp: ts, Line: ln})
+		}
+	case "assistant", "model", "agent", "assistant_reply":
+		if txt != "" {
+			sess.Events = append(sess.Events, adapter.Event{Kind: adapter.EventAssistantReply, Text: txt, Timestamp: ts, Line: ln})
+		}
+	case "tool_use", "tool_call":
+		sess.Events = append(sess.Events, adapter.Event{Kind: adapter.EventToolUse, Tool: strVal(rec["tool"]), Text: txt, Timestamp: ts, Line: ln})
+	case "tool_result":
+		sess.Events = append(sess.Events, adapter.Event{Kind: adapter.EventToolResult, Tool: strVal(rec["tool"]), Text: txt, Timestamp: ts, Line: ln})
+	case "summary", "compaction", "compact_summary":
+		sess.Events = append(sess.Events, adapter.Event{Kind: adapter.EventCompactSummary, Text: firstNonEmpty(strVal(rec["summary"]), txt), Timestamp: ts, Line: ln})
+	}
+}
+
 func parseTranscript(runtimeID string, raw []byte) (*adapter.Session, error) {
 	sess := &adapter.Session{
 		Runtime: runtimeID,
 		Events:  []adapter.Event{},
 	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return sess, nil
+	}
+	if trimmed[0] == '[' {
+		var arr []map[string]any
+		if json.Unmarshal(trimmed, &arr) == nil {
+			for i, rec := range arr {
+				applyRecord(sess, rec, i+1)
+			}
+			return sess, nil
+		}
+	} else if trimmed[0] == '{' {
+		var doc map[string]any
+		if json.Unmarshal(trimmed, &doc) == nil {
+			applyRecord(sess, doc, 1)
+			for _, key := range []string{"messages", "events", "records", "turns", "history"} {
+				if rawList, ok := doc[key].([]any); ok {
+					for i, item := range rawList {
+						if rec, ok := item.(map[string]any); ok {
+							applyRecord(sess, rec, i+1)
+						}
+					}
+					break
+				}
+			}
+			return sess, nil
+		}
+	}
+
 	sc := bufio.NewScanner(bytes.NewReader(raw))
 	sc.Buffer(make([]byte, 64*1024), 16*1024*1024)
 	lineNum := 0
@@ -286,36 +353,7 @@ func parseTranscript(runtimeID string, raw []byte) (*adapter.Session, error) {
 		if json.Unmarshal([]byte(line), &rec) != nil {
 			continue
 		}
-		if sess.ID == "" {
-			sess.ID = firstNonEmpty(strVal(rec["sessionId"]), strVal(rec["id"]))
-		}
-		if sess.Cwd == "" {
-			sess.Cwd = strVal(rec["cwd"])
-		}
-		if sess.Title == "" {
-			sess.Title = strVal(rec["title"])
-		}
-		ts := strVal(rec["timestamp"])
-		ln := lineNum
-		role := firstNonEmpty(strVal(rec["role"]), strVal(rec["type"]))
-		txt := firstNonEmpty(strVal(rec["text"]), strVal(rec["content"]))
-
-		switch role {
-		case "user", "user_prompt":
-			if txt != "" {
-				sess.Events = append(sess.Events, adapter.Event{Kind: adapter.EventUserPrompt, Text: txt, Timestamp: ts, Line: &ln})
-			}
-		case "assistant", "model", "agent", "assistant_reply":
-			if txt != "" {
-				sess.Events = append(sess.Events, adapter.Event{Kind: adapter.EventAssistantReply, Text: txt, Timestamp: ts, Line: &ln})
-			}
-		case "tool_use", "tool_call":
-			sess.Events = append(sess.Events, adapter.Event{Kind: adapter.EventToolUse, Tool: strVal(rec["tool"]), Text: txt, Timestamp: ts, Line: &ln})
-		case "tool_result":
-			sess.Events = append(sess.Events, adapter.Event{Kind: adapter.EventToolResult, Tool: strVal(rec["tool"]), Text: txt, Timestamp: ts, Line: &ln})
-		case "summary", "compaction":
-			sess.Events = append(sess.Events, adapter.Event{Kind: adapter.EventCompactSummary, Text: firstNonEmpty(strVal(rec["summary"]), txt), Timestamp: ts, Line: &ln})
-		}
+		applyRecord(sess, rec, lineNum)
 	}
 	return sess, sc.Err()
 }
@@ -383,6 +421,16 @@ func installTo(dir, runtimeID string, session *adapter.Session, raw []byte, sour
 	if session == nil && len(raw) == 0 {
 		return nil, fmt.Errorf("%s: empty session and raw", runtimeID)
 	}
+	if session == nil && sourceRuntime != runtimeID {
+		parsed, err := parseTranscript(runtimeID, raw)
+		if err != nil {
+			return nil, fmt.Errorf("%s: parse raw session: %w", runtimeID, err)
+		}
+		if parsed == nil || (parsed.ID == "" && parsed.Title == "" && parsed.Cwd == "" && len(parsed.Events) == 0) {
+			return nil, fmt.Errorf("%s: unable to parse raw session", runtimeID)
+		}
+		session = parsed
+	}
 	targetCwd := cwd
 	var id string
 	if session != nil {
@@ -391,6 +439,7 @@ func installTo(dir, runtimeID string, session *adapter.Session, raw []byte, sour
 			targetCwd = session.Cwd
 		}
 	}
+	id = sanitizeSessionID(id)
 	if id == "" {
 		id = uuid.NewString()
 	}
@@ -435,6 +484,31 @@ func classifyRecord(record map[string]any) adapter.RecordClass {
 	}
 }
 
+func sanitizeSessionID(id string) string {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(id))
+	for _, r := range id {
+		switch {
+		case r == '/' || r == '\\' || r == '\x00':
+			b.WriteByte('_')
+		case r < 0x20 || r == 0x7f:
+			continue
+		default:
+			b.WriteRune(r)
+		}
+	}
+	clean := b.String()
+	for strings.Contains(clean, "..") {
+		clean = strings.ReplaceAll(clean, "..", "_")
+	}
+	clean = strings.Trim(clean, ". ")
+	return clean
+}
+
 func strVal(v any) string {
 	s, _ := v.(string)
 	return s
@@ -455,5 +529,8 @@ func truncateRunes(s string, max int) string {
 		return s
 	}
 	r := []rune(s)
+	if max <= 1 {
+		return string(r[:max])
+	}
 	return string(r[:max-1]) + "…"
 }
