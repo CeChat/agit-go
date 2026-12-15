@@ -1,0 +1,284 @@
+name: Release
+
+# Pushing a `v*` or `agit-v*` tag cross-compiles static Go binaries for all 5
+# platforms and attaches them + SHA256SUMS to a GitHub Release, matching the
+# Einsia/agent-git artifact naming contract:
+#
+#   agit-<VERSION>-x86_64-unknown-linux-musl.tar.gz
+#   agit-<VERSION>-aarch64-unknown-linux-musl.tar.gz
+#   agit-<VERSION>-x86_64-apple-darwin.tar.gz
+#   agit-<VERSION>-aarch64-apple-darwin.tar.gz
+#   agit-<VERSION>-x86_64-pc-windows-msvc.tar.gz
+#   SHA256SUMS
+#
+# Each archive root holds `agit` + `agitd` (or `agit.exe` + `agitd.exe` on Windows).
+
+on:
+  push:
+    tags:
+      - 'agit-v*'
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'An existing, reviewed release tag (e.g. v0.3.0 or agit-v0.3.0); leave empty for build_only'
+        required: false
+        type: string
+      build_only:
+        description: 'Build and verify all targets on the selected ref without publishing a Release'
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-${{ inputs.build_only && github.run_id || inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  source:
+    name: Resolve build source
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.tag.outputs.commit }}
+      version: ${{ steps.tag.outputs.version }}
+      prerelease: ${{ steps.tag.outputs.prerelease }}
+    steps:
+      - name: Check manual inputs
+        if: github.event_name == 'workflow_dispatch' && ((inputs.build_only && inputs.tag != '') || (!inputs.build_only && inputs.tag == ''))
+        run: echo 'Supply either a release tag or build_only, not both.' >&2; exit 1
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.build_only && github.sha || format('refs/tags/{0}', env.RELEASE_TAG) }}
+
+      - name: Resolve immutable commit and version
+        id: tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          commit=$(git rev-parse HEAD)
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+          if [[ '${{ inputs.build_only }}' == 'true' ]]; then
+            test "$commit" = "$GITHUB_SHA"
+            echo "version=0.0.0-dev.${commit:0:7}" >> "$GITHUB_OUTPUT"
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          case "$RELEASE_TAG" in
+            agit-v*) VERSION="${RELEASE_TAG#agit-v}" ;;
+            v*)      VERSION="${RELEASE_TAG#v}" ;;
+            *)       echo "::error::release tag must start with agit-v or v"; exit 1 ;;
+          esac
+
+          test "$(git tag --points-at HEAD | grep -Fx "$RELEASE_TAG")" = "$RELEASE_TAG"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then test "$commit" = "$GITHUB_SHA"; fi
+
+          # Strip the tag prefix before testing for pre-release suffixes (e.g. 0.3.0-rc.1)
+          case "$VERSION" in
+            *-*) PRE=true ;;
+            *)   PRE=false ;;
+          esac
+
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRE" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: build ${{ matrix.target }}
+    needs: source
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            goos: linux
+            goarch: amd64
+            ext: ""
+          - target: aarch64-unknown-linux-musl
+            goos: linux
+            goarch: arm64
+            ext: ""
+          - target: x86_64-apple-darwin
+            goos: darwin
+            goarch: amd64
+            ext: ""
+          - target: aarch64-apple-darwin
+            goos: darwin
+            goarch: arm64
+            ext: ""
+          - target: x86_64-pc-windows-msvc
+            goos: windows
+            goarch: amd64
+            ext: ".exe"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.source.outputs.commit }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build static release binaries
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          VERSION: ${{ needs.source.outputs.version }}
+        run: |
+          set -euo pipefail
+          OUT="dist/${{ matrix.target }}"
+          mkdir -p "$OUT"
+          LDFLAGS="-s -w -X github.com/CeChat/agit-go/internal/commands.Version=${VERSION}"
+          go build -trimpath -ldflags="$LDFLAGS" -o "$OUT/agit${{ matrix.ext }}" ./cmd/agit
+          go build -trimpath -ldflags="$LDFLAGS" -o "$OUT/agitd${{ matrix.ext }}" ./cmd/agitd
+          ls -lh "$OUT"
+
+      - name: Verify artifact architecture and linkage
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          EXT: ${{ matrix.ext }}
+        run: |
+          set -euo pipefail
+          BIN="dist/$TARGET/agit$EXT"
+          test -f "$BIN" || { echo "::error::$BIN does not exist"; exit 1; }
+          DESC="$(file -b "$BIN")"
+          echo "$DESC"
+          case "$TARGET" in
+            x86_64-unknown-linux-musl)
+              echo "$DESC" | grep -q 'x86-64'
+              echo "$DESC" | grep -qE 'static-pie linked|statically linked'
+              ! (objdump -T "$BIN" 2>/dev/null | grep -q GLIBC_) || { echo "::error::GLIBC symbols in static Linux binary"; exit 1; }
+              ;;
+            aarch64-unknown-linux-musl)
+              echo "$DESC" | grep -q 'aarch64'
+              echo "$DESC" | grep -qE 'static-pie linked|statically linked'
+              ;;
+            x86_64-apple-darwin)
+              echo "$DESC" | grep -q 'x86_64'
+              ;;
+            aarch64-apple-darwin)
+              echo "$DESC" | grep -q 'arm64'
+              ;;
+            x86_64-pc-windows-msvc)
+              echo "$DESC" | grep -q 'PE32+'
+              echo "$DESC" | grep -q 'x86-64'
+              ;;
+          esac
+
+      - name: Set up QEMU (for aarch64 container smoke test)
+        if: matrix.target == 'aarch64-unknown-linux-musl'
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Smoke-test Linux binary across distros
+        if: matrix.goos == 'linux'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.source.outputs.version }}
+        run: |
+          set -euo pipefail
+          BIN="$PWD/dist/$TARGET/agit"
+          case "$TARGET" in
+            aarch64-*) PLAT=linux/arm64 ;;
+            *)         PLAT=linux/amd64 ;;
+          esac
+          for img in alpine:3 debian:11 ubuntu:24.04; do
+            echo "── $img ($PLAT)"
+            docker run --rm --platform "$PLAT" -v "$BIN:/agit:ro" "$img" /bin/sh -c "
+              /agit --version | grep -q '$VERSION' &&
+              /agit --json doctor > /tmp/doctor.json &&
+              cat /tmp/doctor.json
+            "
+          done
+
+      - name: Package release archive
+        if: "!inputs.build_only"
+        shell: bash
+        env:
+          VERSION: ${{ needs.source.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          EXT: ${{ matrix.ext }}
+        run: |
+          set -euo pipefail
+          ARCHIVE="agit-${VERSION}-${TARGET}.tar.gz"
+          tar -C "dist/${TARGET}" -czf "$ARCHIVE" "agit${EXT}" "agitd${EXT}"
+          echo "ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
+          ls -lh "$ARCHIVE"
+
+      - name: Upload build artifact
+        if: "!inputs.build_only"
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+
+  release:
+    name: publish release
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.build_only && inputs.tag != '')
+    needs: [source, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: dist-*
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum agit-*.tar.gz > SHA256SUMS
+          echo "── SHA256SUMS ──"
+          cat SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" -eq 5
+
+      - name: Publish to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          files: |
+            dist/agit-*.tar.gz
+            dist/SHA256SUMS
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          prerelease: ${{ needs.source.outputs.prerelease }}
+
+      # Explicitly enforce prerelease & make_latest flags (ported from Einsia/agent-git)
+      - name: Set prerelease flag and Latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WANT: ${{ needs.source.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          API="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases"
+          AUTH="Authorization: Bearer $GH_TOKEN"
+          JSON='Accept: application/vnd.github+json'
+
+          [ -n "$WANT" ] || { echo "::error::prerelease decision arrived empty"; exit 1; }
+          if [ "$WANT" = true ]; then LATEST=false; else LATEST=true; fi
+
+          curl -fsS -H "$AUTH" -H "$JSON" "$API/tags/$RELEASE_TAG" -o rel.json
+          ID="$(jq -r '.id' rel.json)"
+          curl -fsS -X PATCH -H "$AUTH" -H "$JSON" "$API/$ID" \
+               -d "{\"prerelease\":$WANT,\"make_latest\":\"$LATEST\"}" -o patched.json
+          NOW="$(jq -r '.prerelease' patched.json)"
+          [ "$NOW" = "$WANT" ] || { echo "::error::prerelease is still $NOW, want $WANT"; exit 1; }

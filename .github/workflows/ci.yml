@@ -2,82 +2,183 @@ name: CI
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [main]
   pull_request:
-    branches: [ main, master ]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
-    name: Test & Vet (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ ubuntu-latest ]
+    name: Test, Vet & CLI Contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Setup Go
-        uses: actions/setup-go@v5
+      - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
 
-      - name: Configure Git for Tests
-        run: |
-          git config --global user.name "CI Runner"
-          git config --global user.email "ci@agit-go.local"
-          git config --global init.defaultBranch main
-
-      - name: Go Vet
+      - name: Go vet
         run: go vet ./...
 
-      - name: Go Test (race)
+      - name: Go test (with race detector)
         run: go test -race -count=1 ./...
 
+      - name: CLI & MCP contract smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/bin/agit" ./cmd/agit
+          CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/bin/agitd" ./cmd/agitd
+
+          "$RUNNER_TEMP/bin/agit" --version
+
+          WORK="$RUNNER_TEMP/smoke-repo"
+          mkdir -p "$WORK"
+          git -C "$WORK" init -q
+          git -C "$WORK" config user.name "CI Smoke"
+          git -C "$WORK" config user.email "ci@example.com"
+
+          (cd "$WORK" && "$RUNNER_TEMP/bin/agit" --json doctor)
+          (cd "$WORK" && "$RUNNER_TEMP/bin/agit" --json init)
+          (cd "$WORK" && "$RUNNER_TEMP/bin/agit" --json status)
+          (cd "$WORK" && "$RUNNER_TEMP/bin/agit" --json discover)
+          (cd "$WORK" && "$RUNNER_TEMP/bin/agit" --json scan)
+
+          # Verify MCP stdio server responds to initialize and tools/list with all 8 tools
+          MCP_OUT="$(
+            printf '%s\n%s\n' \
+              '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci","version":"1.0"}}}' \
+              '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
+            | (cd "$WORK" && "$RUNNER_TEMP/bin/agit" mcp)
+          )"
+          echo "$MCP_OUT" | grep -q '"agit_status"'
+          echo "$MCP_OUT" | grep -q '"agit_discover"'
+          echo "$MCP_OUT" | grep -q '"agit_log"'
+          echo "$MCP_OUT" | grep -q '"agit_show"'
+          echo "$MCP_OUT" | grep -q '"agit_search"'
+          echo "$MCP_OUT" | grep -q '"agit_context"'
+          echo "$MCP_OUT" | grep -q '"agit_diff"'
+          echo "$MCP_OUT" | grep -q '"agit_scan"'
+
   build:
-    name: Cross-Platform Build
-    needs: test
+    name: Build & Verify (${{ matrix.target }})
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
         include:
-          - goos: linux
+          - target: x86_64-unknown-linux-musl
+            goos: linux
             goarch: amd64
-          - goos: linux
+            ext: ""
+          - target: aarch64-unknown-linux-musl
+            goos: linux
             goarch: arm64
-          - goos: darwin
+            ext: ""
+          - target: x86_64-apple-darwin
+            goos: darwin
             goarch: amd64
-          - goos: darwin
+            ext: ""
+          - target: aarch64-apple-darwin
+            goos: darwin
             goarch: arm64
-          - goos: windows
+            ext: ""
+          - target: x86_64-pc-windows-msvc
+            goos: windows
             goarch: amd64
+            ext: ".exe"
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Setup Go
-        uses: actions/setup-go@v5
+      - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
 
-      - name: Build Binary
+      - name: Cross-compile static binaries
         env:
+          CGO_ENABLED: "0"
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
-          CGO_ENABLED: "0"
         run: |
-          EXT=""
-          if [ "$GOOS" = "windows" ]; then EXT=".exe"; fi
-          if [ -d "./cmd/agit" ]; then
-            go build -trimpath -ldflags="-s -w" -o "dist/agit-${GOOS}-${GOARCH}${EXT}" ./cmd/agit
-          else
-            go build ./...
-          fi
+          set -euo pipefail
+          mkdir -p "dist/${{ matrix.target }}"
+          go build -trimpath -ldflags="-s -w" -o "dist/${{ matrix.target }}/agit${{ matrix.ext }}" ./cmd/agit
+          go build -trimpath -ldflags="-s -w" -o "dist/${{ matrix.target }}/agitd${{ matrix.ext }}" ./cmd/agitd
+          ls -lh "dist/${{ matrix.target }}"
+
+      # Ported from Einsia/agent-git: verify the artifact actually exists, matches the
+      # declared target architecture, and Linux artifacts are purely static with zero GLIBC floor.
+      - name: Verify artifact architecture and linkage
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          EXT: ${{ matrix.ext }}
+        run: |
+          set -euo pipefail
+          BIN="dist/$TARGET/agit$EXT"
+          test -f "$BIN" || { echo "::error::$BIN does not exist"; exit 1; }
+          DESC="$(file -b "$BIN")"
+          echo "$DESC"
+          case "$TARGET" in
+            x86_64-unknown-linux-musl)
+              echo "$DESC" | grep -q 'x86-64'
+              echo "$DESC" | grep -qE 'static-pie linked|statically linked'
+              ! (objdump -T "$BIN" 2>/dev/null | grep -q GLIBC_) || { echo "::error::GLIBC symbols in static Linux binary"; exit 1; }
+              ;;
+            aarch64-unknown-linux-musl)
+              echo "$DESC" | grep -q 'aarch64'
+              echo "$DESC" | grep -qE 'static-pie linked|statically linked'
+              ;;
+            x86_64-apple-darwin)
+              echo "$DESC" | grep -q 'x86_64'
+              ;;
+            aarch64-apple-darwin)
+              echo "$DESC" | grep -q 'arm64'
+              ;;
+            x86_64-pc-windows-msvc)
+              echo "$DESC" | grep -q 'PE32+'
+              echo "$DESC" | grep -q 'x86-64'
+              ;;
+          esac
+
+      # Ported from Einsia/agent-git: prove static Linux binaries run on Alpine and older/newer distros.
+      - name: Set up QEMU (for aarch64 container smoke test)
+        if: matrix.target == 'aarch64-unknown-linux-musl'
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Smoke-test Linux binary across distros
+        if: matrix.goos == 'linux'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          BIN="$PWD/dist/$TARGET/agit"
+          case "$TARGET" in
+            aarch64-*) PLAT=linux/arm64 ;;
+            *)         PLAT=linux/amd64 ;;
+          esac
+          for img in alpine:3 debian:11 ubuntu:24.04; do
+            echo "── $img ($PLAT)"
+            docker run --rm --platform "$PLAT" -v "$BIN:/agit:ro" "$img" /bin/sh -c '
+              /agit --version &&
+              /agit --json doctor > /tmp/doctor.json &&
+              cat /tmp/doctor.json &&
+              grep -q "\"ok\"" /tmp/doctor.json
+            '
+          done
