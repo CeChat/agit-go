@@ -224,8 +224,9 @@ func (c *Client) PollDeviceLogin(ctx context.Context, deviceCode string) (*infra
 		RefreshToken string     `json:"refresh_token"`
 		Username     string     `json:"username"`
 		Email        string     `json:"email"`
-		ExpiresIn    int64      `json:"expires_in"`
-		ExpiresAt    *time.Time `json:"expires_at"`
+		ExpiresIn       int64      `json:"expires_in"`
+		ExpiresAt       *time.Time `json:"expires_at"`
+		AccessExpiresAt *time.Time `json:"access_expires_at"`
 	}
 	if err := json.Unmarshal(raw, &payload); err != nil {
 		return nil, fmt.Errorf("decode device login response: %w", err)
@@ -237,7 +238,10 @@ func (c *Client) PollDeviceLogin(ctx context.Context, deviceCode string) (*infra
 		return nil, errors.New("hub device login response missing access_token")
 	}
 	now := time.Now().UTC()
-	exp := payload.ExpiresAt
+	exp := payload.AccessExpiresAt
+	if exp == nil {
+		exp = payload.ExpiresAt
+	}
 	if exp == nil && payload.ExpiresIn > 0 {
 		t := now.Add(time.Duration(payload.ExpiresIn) * time.Second)
 		exp = &t

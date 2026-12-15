@@ -5,6 +5,12 @@ All notable changes to **aggo** (`github.com/CeChat/agit-go`) will be documented
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-15
+
+### Fixed
+- **`aggo login` device flow polling**: loop on `authorization_pending` according to the server-returned `interval` until browser authorization completes, times out (`expires_in`), or the context is canceled (verified live against `https://agent-git.com`).
+- **Hub device token schema**: parse `access_expires_at` returned by `POST /api/auth/device/token` in addition to `expires_at` and `expires_in`.
+
 ## [0.3.0] - 2026-12-15
 
 ### Added

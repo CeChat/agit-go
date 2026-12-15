@@ -671,3 +671,38 @@ func TestValidateRepoCoordsAndInputValidation(t *testing.T) {
 		t.Fatal("expected error for invalid coords in CreateShare")
 	}
 }
+
+func TestPollDeviceLogin_AccessExpiresAt(t *testing.T) {
+	wantExp := time.Date(2027, 1, 15, 12, 0, 0, 0, time.UTC)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/auth/device/token" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":       "tok_live_schema",
+				"refresh_token":      "ref_live_schema",
+				"access_expires_at":  wantExp.Format(time.RFC3339),
+				"refresh_expires_at": wantExp.Add(24 * time.Hour).Format(time.RFC3339),
+				"account_id":         "acc_123",
+				"username":           "cechat",
+				"email":              "cechat@donz.si",
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(srv.URL)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	cred, err := c.PollDeviceLogin(context.Background(), "dev-live")
+	if err != nil {
+		t.Fatalf("PollDeviceLogin: %v", err)
+	}
+	if cred.ExpiresAt == nil || !cred.ExpiresAt.Equal(wantExp) {
+		t.Fatalf("ExpiresAt = %v, want %v", cred.ExpiresAt, wantExp)
+	}
+	if cred.RefreshToken != "ref_live_schema" || cred.Username != "cechat" || cred.Email != "cechat@donz.si" {
+		t.Fatalf("unexpected credential fields: %+v", cred)
+	}
+}
