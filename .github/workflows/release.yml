@@ -11,7 +11,7 @@ name: Release
 #   agit-<VERSION>-x86_64-pc-windows-msvc.tar.gz
 #   SHA256SUMS
 #
-# Each archive root holds `agit` + `agitd` (or `agit.exe` + `agitd.exe` on Windows).
+# The archive root holds `agit.exe` on Windows and `agit` elsewhere.
 
 on:
   push:
@@ -128,7 +128,7 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Build static release binaries
+      - name: Build static release binary
         env:
           CGO_ENABLED: "0"
           GOOS: ${{ matrix.goos }}
@@ -140,7 +140,6 @@ jobs:
           mkdir -p "$OUT"
           LDFLAGS="-s -w -X github.com/CeChat/agit-go/internal/commands.Version=${VERSION}"
           go build -trimpath -ldflags="$LDFLAGS" -o "$OUT/agit${{ matrix.ext }}" ./cmd/agit
-          go build -trimpath -ldflags="$LDFLAGS" -o "$OUT/agitd${{ matrix.ext }}" ./cmd/agitd
           ls -lh "$OUT"
 
       - name: Verify artifact architecture and linkage
@@ -214,7 +213,7 @@ jobs:
         run: |
           set -euo pipefail
           ARCHIVE="agit-${VERSION}-${TARGET}.tar.gz"
-          tar -C "dist/${TARGET}" -czf "$ARCHIVE" "agit${EXT}" "agitd${EXT}"
+          tar -C "dist/${TARGET}" -czf "$ARCHIVE" "agit${EXT}"
           echo "ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
           ls -lh "$ARCHIVE"
 

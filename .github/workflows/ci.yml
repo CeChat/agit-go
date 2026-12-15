@@ -39,7 +39,6 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/bin"
           CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/bin/agit" ./cmd/agit
-          CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/bin/agitd" ./cmd/agitd
 
           "$RUNNER_TEMP/bin/agit" --version
 
@@ -107,7 +106,7 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Cross-compile static binaries
+      - name: Cross-compile static binary
         env:
           CGO_ENABLED: "0"
           GOOS: ${{ matrix.goos }}
@@ -116,7 +115,6 @@ jobs:
           set -euo pipefail
           mkdir -p "dist/${{ matrix.target }}"
           go build -trimpath -ldflags="-s -w" -o "dist/${{ matrix.target }}/agit${{ matrix.ext }}" ./cmd/agit
-          go build -trimpath -ldflags="-s -w" -o "dist/${{ matrix.target }}/agitd${{ matrix.ext }}" ./cmd/agitd
           ls -lh "dist/${{ matrix.target }}"
 
       # Ported from Einsia/agent-git: verify the artifact actually exists, matches the
