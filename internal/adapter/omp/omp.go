@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -29,6 +31,8 @@ const (
 	// TitleSlotBytes is the fixed-width byte length (including trailing '\n')
 	// of the modern OMP title header slot.
 	TitleSlotBytes = 256
+	// maxSubSessionDepth bounds recursive subagent directory traversal.
+	maxSubSessionDepth = 16
 )
 
 // Adapter implements adapter.Adapter for OMP (oh-my-pi).
@@ -133,13 +137,89 @@ func CwdSlug(cwd string) string {
 	return b.String()
 }
 
-// ProjectDir returns the per-cwd session directory: <sessions_dir>/--<cwd-slug>--.
+// EncodeSessionDirName encodes cwd into the canonical OMP v19.6.1 session
+// bucket directory name (matching session-paths.ts):
+//   - Under os.TempDir(): "-tmp" or "-tmp-<rel>"
+//   - Under os.UserHomeDir(): "-" or "-<rel>"
+//   - Otherwise: "--<CwdSlug(cwd)>--"
+func EncodeSessionDirName(cwd string) string {
+	if strings.TrimSpace(cwd) == "" {
+		return "--default--"
+	}
+	canonicalCwd := resolveEquivalentPath(cwd)
+
+	// Temp root is checked first (more specific when temp nests under home).
+	if tmpRoot := strings.TrimSpace(os.TempDir()); tmpRoot != "" {
+		canonicalTmp := resolveEquivalentPath(tmpRoot)
+		if rel, ok := relativeWithin(canonicalTmp, canonicalCwd); ok {
+			return encodeRelativeDirName("-tmp", rel)
+		}
+	}
+
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		canonicalHome := resolveEquivalentPath(home)
+		if rel, ok := relativeWithin(canonicalHome, canonicalCwd); ok {
+			return encodeRelativeDirName("-", rel)
+		}
+	}
+
+	return "--" + CwdSlug(canonicalCwd) + "--"
+}
+
+// SessionDirNames returns all candidate bucket directory names (canonical OMP
+// v19.6.1 name plus legacy "--<cwd-slug>--" name) for cwd, deduplicated.
+func SessionDirNames(cwd string) []string {
+	primary := EncodeSessionDirName(cwd)
+	legacy := "--" + CwdSlug(cwd) + "--"
+	if primary == legacy {
+		return []string{primary}
+	}
+	return []string{primary, legacy}
+}
+
+func resolveEquivalentPath(p string) string {
+	cleaned := filepath.Clean(p)
+	if abs, err := filepath.Abs(cleaned); err == nil {
+		cleaned = abs
+	}
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return cleaned
+}
+
+func relativeWithin(root, target string) (string, bool) {
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return "", false
+	}
+	if rel == "." {
+		return "", true
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", false
+	}
+	return rel, true
+}
+
+func encodeRelativeDirName(prefix, rel string) string {
+	if rel == "" {
+		return prefix
+	}
+	encoded := CwdSlug(rel)
+	if strings.HasSuffix(prefix, "-") {
+		return prefix + encoded
+	}
+	return prefix + "-" + encoded
+}
+
+// ProjectDir returns the per-cwd session directory: <sessions_dir>/<encoded-cwd>.
 func ProjectDir(cwd string) (string, error) {
 	root, err := SessionsDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(root, "--"+CwdSlug(cwd)+"--"), nil
+	return filepath.Join(root, EncodeSessionDirName(cwd)), nil
 }
 
 // SkillDir returns <agent_dir>/skills/agit.
@@ -228,7 +308,121 @@ export default function agitExtension(api) {
 `
 }
 
-// Discover lists OMP sessions on disk without parsing full transcripts.
+// SubSessionRef describes a persisted OMP subagent child session stored beside
+// its parent transcript (<parent_stem>/<AgentId>.jsonl).
+type SubSessionRef struct {
+	Key              string             `json:"key"`
+	AgentID          string             `json:"agent_id"`
+	ParentKey        string             `json:"parent_key,omitempty"`
+	Path             string             `json:"path"`
+	SessionID        string             `json:"session_id,omitempty"`
+	Agent            string             `json:"agent,omitempty"`
+	Task             string             `json:"task,omitempty"`
+	ParentToolCallID string             `json:"parent_tool_call_id,omitempty"`
+	Aborted          bool               `json:"aborted,omitempty"`
+	Ref              adapter.SessionRef `json:"ref"`
+}
+
+// DiscoverSubSessions discovers nested OMP subagent transcripts stored under
+// <session_stem>/<AgentId>.jsonl (and recursively <AgentId>/<Child>.jsonl),
+// matching OMP v19.6.1's sub-sessions.ts layout.
+func DiscoverSubSessions(sessionPath string) ([]SubSessionRef, error) {
+	if !strings.HasSuffix(sessionPath, ".jsonl") {
+		return nil, nil
+	}
+	rootDir := strings.TrimSuffix(sessionPath, ".jsonl")
+	info, err := os.Stat(rootDir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, nil
+	}
+	var out []SubSessionRef
+	walkSubSessionDir(rootDir, "", 0, &out)
+	return out, nil
+}
+
+func walkSubSessionDir(dir, parentKey string, depth int, out *[]SubSessionRef) {
+	if depth > maxSubSessionDepth {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	fileNames := make(map[string]struct{}, len(entries))
+	childDirs := make(map[string]struct{})
+	var sortedFiles []string
+	for _, e := range entries {
+		name := e.Name()
+		// Skip symlinks to prevent directory cycles.
+		if e.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		if e.IsDir() {
+			childDirs[name] = struct{}{}
+		} else {
+			fileNames[name] = struct{}{}
+			sortedFiles = append(sortedFiles, name)
+		}
+	}
+	sort.Strings(sortedFiles)
+	for _, name := range sortedFiles {
+		if !isSessionTranscriptName(name) || isAdvisorTranscriptName(name) {
+			continue
+		}
+		agentID := strings.TrimSuffix(name, ".jsonl")
+		if agentID == "" || agentID == "." || agentID == ".." {
+			continue
+		}
+		fullPath := filepath.Join(dir, name)
+		absPath, err := filepath.Abs(fullPath)
+		if err == nil {
+			fullPath = absPath
+		}
+		meta, ok := inspectSessionFileDetailed(fullPath)
+		if !ok {
+			continue
+		}
+		key := agentID
+		if parentKey != "" {
+			key = parentKey + "/" + agentID
+		}
+		_, abortedA := fileNames[name+".aborted"]
+		_, abortedB := fileNames[agentID+".tombstone"]
+		_, abortedC := fileNames[name+".tombstone"]
+		*out = append(*out, SubSessionRef{
+			Key:              key,
+			AgentID:          agentID,
+			ParentKey:        parentKey,
+			Path:             fullPath,
+			SessionID:        meta.ref.ID,
+			Agent:            meta.agent,
+			Task:             meta.task,
+			ParentToolCallID: meta.parentToolCallID,
+			Aborted:          abortedA || abortedB || abortedC,
+			Ref:              meta.ref,
+		})
+		if _, hasSubDir := childDirs[agentID]; hasSubDir {
+			walkSubSessionDir(filepath.Join(dir, agentID), key, depth+1, out)
+		}
+	}
+}
+
+func isSessionTranscriptName(name string) bool {
+	return strings.HasSuffix(name, ".jsonl") && !strings.Contains(name, ".bak")
+}
+
+func isAdvisorTranscriptName(name string) bool {
+	return strings.HasPrefix(name, "__advisor")
+}
+
+// Discover lists OMP sessions on disk (including all CWD bucket encodings and
+// nested subagent transcripts) without parsing full transcripts.
 func (a *Adapter) Discover() ([]adapter.SessionRef, error) {
 	var refs []adapter.SessionRef
 	seenPath := make(map[string]struct{})
@@ -249,39 +443,38 @@ func (a *Adapter) Discover() ([]adapter.SessionRef, error) {
 		refs = append(refs, ref)
 	}
 
-	if root, err := SessionsDir(); err == nil {
-		if info, statErr := os.Stat(root); statErr == nil && info.IsDir() {
-			entries, readErr := os.ReadDir(root)
-			if readErr == nil {
-				for _, entry := range entries {
-					p := filepath.Join(root, entry.Name())
-					if entry.IsDir() {
-						subEntries, err := os.ReadDir(p)
-						if err != nil {
-							continue
-						}
-						for _, sub := range subEntries {
-							if !sub.IsDir() && strings.HasSuffix(sub.Name(), ".jsonl") {
-								addFile(filepath.Join(p, sub.Name()))
-							}
-						}
-					} else if strings.HasSuffix(entry.Name(), ".jsonl") {
-						addFile(p)
-					}
-				}
+	var scanDir func(dir string, depth int)
+	scanDir = func(dir string, depth int) {
+		if depth > maxSubSessionDepth {
+			return
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			if entry.Type()&os.ModeSymlink != 0 {
+				continue
+			}
+			p := filepath.Join(dir, name)
+			if entry.IsDir() {
+				scanDir(p, depth+1)
+			} else if isSessionTranscriptName(name) && !isAdvisorTranscriptName(name) {
+				addFile(p)
 			}
 		}
 	}
 
-	for _, flatDir := range FlatSessionDirs() {
-		entries, err := os.ReadDir(flatDir)
-		if err != nil {
-			continue
+	if root, err := SessionsDir(); err == nil {
+		if info, statErr := os.Stat(root); statErr == nil && info.IsDir() {
+			scanDir(root, 0)
 		}
-		for _, entry := range entries {
-			if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".jsonl") {
-				addFile(filepath.Join(flatDir, entry.Name()))
-			}
+	}
+
+	for _, flatDir := range FlatSessionDirs() {
+		if info, statErr := os.Stat(flatDir); statErr == nil && info.IsDir() {
+			scanDir(flatDir, 0)
 		}
 	}
 
@@ -317,14 +510,31 @@ func (a *Adapter) Locate(sessionID string) (string, error) {
 	return "", fmt.Errorf("omp: session %q not found: %w", sessionID, fs.ErrNotExist)
 }
 
+type inspectedMeta struct {
+	ref              adapter.SessionRef
+	agent            string
+	task             string
+	parentSession    string
+	forkTrigger      string
+	parentToolCallID string
+}
+
 func inspectSessionFile(path string) (adapter.SessionRef, bool) {
+	meta, ok := inspectSessionFileDetailed(path)
+	if !ok {
+		return adapter.SessionRef{}, false
+	}
+	return meta.ref, true
+}
+
+func inspectSessionFileDetailed(path string) (inspectedMeta, bool) {
 	info, err := os.Stat(path)
 	if err != nil || info.IsDir() {
-		return adapter.SessionRef{}, false
+		return inspectedMeta{}, false
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return adapter.SessionRef{}, false
+		return inspectedMeta{}, false
 	}
 	defer f.Close()
 
@@ -332,12 +542,17 @@ func inspectSessionFile(path string) (adapter.SessionRef, bool) {
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 
 	var (
-		title      string
-		sessionID  string
-		cwd        string
-		preview    string
-		foundHdr   bool
-		linesRead  int
+		title            string
+		sessionID        string
+		cwd              string
+		preview          string
+		agent            string
+		task             string
+		parentSession    string
+		forkTrigger      string
+		parentToolCallID string
+		foundHdr         bool
+		linesRead        int
 	)
 
 	for scanner.Scan() && linesRead < 40 {
@@ -356,6 +571,10 @@ func inspectSessionFile(path string) (adapter.SessionRef, bool) {
 			if t := strVal(rec["title"]); t != "" {
 				title = t
 			}
+		case "title_change":
+			if t := strVal(rec["title"]); t != "" {
+				title = t
+			}
 		case "session":
 			foundHdr = true
 			if id := strVal(rec["id"]); id != "" {
@@ -366,6 +585,25 @@ func inspectSessionFile(path string) (adapter.SessionRef, bool) {
 			}
 			if t := strVal(rec["title"]); t != "" && title == "" {
 				title = t
+			}
+			if ps := strVal(rec["parentSession"]); ps != "" {
+				parentSession = ps
+			}
+			if ft := strVal(rec["forkTrigger"]); ft != "" {
+				forkTrigger = ft
+			}
+		case "session_init":
+			if c := strVal(rec["cwd"]); c != "" && cwd == "" {
+				cwd = c
+			}
+			if ag := strVal(rec["agent"]); ag != "" {
+				agent = ag
+			}
+			if tk := strVal(rec["task"]); tk != "" {
+				task = tk
+			}
+			if ptc := strVal(rec["parentToolCallId"]); ptc != "" {
+				parentToolCallID = ptc
 			}
 		case "session_info":
 			if t := firstNonEmpty(strVal(rec["name"]), strVal(rec["title"])); t != "" {
@@ -378,21 +616,31 @@ func inspectSessionFile(path string) (adapter.SessionRef, bool) {
 				}
 			}
 		}
-		if foundHdr && preview != "" && title != "" {
+		if foundHdr && preview != "" && title != "" && (forkTrigger != "task" || agent != "") {
 			break
 		}
 	}
 
 	if !foundHdr {
-		return adapter.SessionRef{}, false
+		return inspectedMeta{}, false
 	}
 	if sessionID == "" {
 		sessionID = sessionIDFromFilename(path)
 	}
+	if title == "" && agent != "" {
+		if task != "" {
+			title = fmt.Sprintf("[%s] %s", agent, truncateRunes(task, 80))
+		} else {
+			title = fmt.Sprintf("[%s]", agent)
+		}
+	}
+	if preview == "" && task != "" {
+		preview = task
+	}
 	if preview != "" {
 		preview = truncateRunes(preview, 120)
 	}
-	return adapter.SessionRef{
+	ref := adapter.SessionRef{
 		ID:        sessionID,
 		Runtime:   RuntimeID,
 		Path:      path,
@@ -401,6 +649,14 @@ func inspectSessionFile(path string) (adapter.SessionRef, bool) {
 		Preview:   preview,
 		UpdatedAt: info.ModTime().UTC().Format(time.RFC3339),
 		SizeBytes: info.Size(),
+	}
+	return inspectedMeta{
+		ref:              ref,
+		agent:            agent,
+		task:             task,
+		parentSession:    parentSession,
+		forkTrigger:      forkTrigger,
+		parentToolCallID: parentToolCallID,
 	}, true
 }
 
@@ -413,17 +669,21 @@ func sessionIDFromFilename(path string) string {
 }
 
 type rawEntry struct {
-	lineNum  int
-	rec      map[string]any
-	recType  string
-	id       string
-	parentID string
+	lineNum        int
+	rec            map[string]any
+	recType        string
+	id             string
+	parentID       string
+	hasActiveLeaf  bool
+	activeLeafID   string
+	activeLeafNull bool
 }
 
 // Parse parses raw OMP JSONL transcript bytes into the unified Session IR.
 // Supports both modern files (256-byte title slot + session header) and legacy
 // files starting directly with the session header, and reconstructs the active
-// branch by walking the id/parentId tree from root to leaf.
+// branch by walking the id/parentId tree from root to leaf (honoring both
+// OMP v19.6.1 activeLeafId on off-branch entries and legacy leaf markers).
 func (a *Adapter) Parse(raw []byte) (*adapter.Session, error) {
 	sess := &adapter.Session{
 		Runtime: RuntimeID,
@@ -431,10 +691,11 @@ func (a *Adapter) Parse(raw []byte) (*adapter.Session, error) {
 	}
 
 	var (
-		entries        []rawEntry
-		treeNodes      = make(map[string]rawEntry)
-		lastTreeID     string
-		explicitLeafID string
+		entries            []rawEntry
+		treeNodes          = make(map[string]rawEntry)
+		lastSelfSelectedID string
+		explicitLeafID     string
+		leafCleared        bool
 	)
 
 	scanner := bufio.NewScanner(bytes.NewReader(raw))
@@ -472,6 +733,7 @@ func (a *Adapter) Parse(raw []byte) (*adapter.Session, error) {
 		case "leaf":
 			if lid := firstNonEmpty(strVal(rec["leafId"]), strVal(rec["id"])); lid != "" {
 				explicitLeafID = lid
+				leafCleared = false
 			}
 			continue
 		}
@@ -483,25 +745,51 @@ func (a *Adapter) Parse(raw []byte) (*adapter.Session, error) {
 			id:       strVal(rec["id"]),
 			parentID: strVal(rec["parentId"]),
 		}
+		if rawLeaf, hasLeaf := rec["activeLeafId"]; hasLeaf {
+			e.hasActiveLeaf = true
+			if rawLeaf == nil {
+				e.activeLeafNull = true
+			} else if s, ok := rawLeaf.(string); ok {
+				e.activeLeafID = s
+			}
+		}
+
 		entries = append(entries, e)
 		if e.id != "" {
 			treeNodes[e.id] = e
-			lastTreeID = e.id
-			// A tree entry appended after a leaf pointer supersedes it.
-			explicitLeafID = ""
+			if e.hasActiveLeaf {
+				if e.activeLeafNull {
+					explicitLeafID = ""
+					leafCleared = true
+				} else if e.activeLeafID != "" {
+					explicitLeafID = e.activeLeafID
+					leafCleared = false
+					if e.activeLeafID == e.id {
+						lastSelfSelectedID = e.id
+					}
+				}
+			} else {
+				lastSelfSelectedID = e.id
+				// A self-selecting tree entry appended after a leaf pointer supersedes it.
+				explicitLeafID = ""
+				leafCleared = false
+			}
 		}
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, fmt.Errorf("omp: scan transcript: %w", err)
 	}
 
-	// Reconstruct active branch if tree IDs are present.
+	// Reconstruct active branch if tree IDs are present (matching OMP resolveSessionLeafId).
 	active := entries
 	leafID := explicitLeafID
-	if leafID == "" {
-		leafID = lastTreeID
+	if leafID == "" && !leafCleared {
+		leafID = lastSelfSelectedID
 	}
 	if leafID != "" && len(treeNodes) > 0 {
+		if _, exists := treeNodes[leafID]; !exists && lastSelfSelectedID != "" {
+			leafID = lastSelfSelectedID
+		}
 		if _, exists := treeNodes[leafID]; exists {
 			var branch []rawEntry
 			visited := make(map[string]bool)
@@ -550,7 +838,7 @@ type toolCallMeta struct {
 
 func parseRecord(rec map[string]any, lineNum int, sess *adapter.Session, calls map[string]toolCallMeta) []adapter.Event {
 	recType := strVal(rec["type"])
-	ts := strVal(rec["timestamp"])
+	ts := timestampVal(rec["timestamp"])
 	ln := intPtr(lineNum)
 
 	switch recType {
@@ -560,17 +848,30 @@ func parseRecord(rec map[string]any, lineNum int, sess *adapter.Session, calls m
 			return nil
 		}
 		if ts == "" {
-			ts = strVal(msg["timestamp"])
+			ts = timestampVal(msg["timestamp"])
 		}
 		role := strVal(msg["role"])
 		switch role {
 		case "user":
 			text := extractMessageText(msg["content"])
 			if text == "" {
+				if irc, ok := msg["parentIrc"].(map[string]any); ok {
+					from := strVal(irc["from"])
+					body := strVal(irc["body"])
+					if body != "" {
+						if from != "" {
+							text = fmt.Sprintf("[%s] %s", from, body)
+						} else {
+							text = body
+						}
+					}
+				}
+			}
+			if text == "" {
 				return nil
 			}
 			kind := adapter.EventUserPrompt
-			if boolVal(msg["interjection"]) || strVal(msg["source"]) == "interjection" {
+			if boolVal(msg["interjection"]) || boolVal(msg["steering"]) || strVal(msg["source"]) == "interjection" {
 				kind = adapter.EventUserInterjection
 			}
 			return []adapter.Event{{
@@ -584,7 +885,18 @@ func parseRecord(rec map[string]any, lineNum int, sess *adapter.Session, calls m
 			if m := strVal(msg["model"]); m != "" {
 				sess.Model = m
 			}
-			return parseAssistantContent(msg["content"], ts, ln, calls)
+			evts := parseAssistantContent(msg["content"], ts, ln, calls)
+			if len(evts) == 0 {
+				if errMsg := strVal(msg["errorMessage"]); errMsg != "" && errMsg != "__omp.silent_abort__" {
+					evts = append(evts, adapter.Event{
+						Kind:      adapter.EventAssistantReply,
+						Text:      prefixError(errMsg),
+						Timestamp: ts,
+						Line:      ln,
+					})
+				}
+			}
+			return evts
 
 		case "toolResult", "tool_result", "tool":
 			callID := firstNonEmpty(strVal(msg["toolCallId"]), strVal(msg["tool_call_id"]))
@@ -604,19 +916,145 @@ func parseRecord(rec map[string]any, lineNum int, sess *adapter.Session, calls m
 			if text == "" {
 				text = strVal(msg["output"])
 			}
+			if text == "" {
+				text = formatTaskDetailsSummary(msg["details"])
+			}
 			if boolVal(msg["isError"]) || boolVal(msg["is_error"]) {
-				trimmed := strings.TrimSpace(text)
-				lower := strings.ToLower(trimmed)
-				if trimmed == "" {
-					text = "[error]"
-				} else if !strings.HasPrefix(lower, "[error]") {
-					text = "[error] " + text
-				}
+				text = prefixError(text)
 			}
 			return []adapter.Event{{
 				Kind:      adapter.EventToolResult,
 				Tool:      toolName,
 				Text:      text,
+				Paths:     paths,
+				Timestamp: ts,
+				Line:      ln,
+			}}
+
+		case "bashExecution":
+			cmdStr := strVal(msg["command"])
+			output := strVal(msg["output"])
+			if imgs := extractImageDescriptors(msg["images"]); len(imgs) > 0 {
+				if output != "" {
+					output += "\n" + strings.Join(imgs, "\n")
+				} else {
+					output = strings.Join(imgs, "\n")
+				}
+			}
+			exitCode, hasExitCode := intVal(msg["exitCode"])
+			cancelled := boolVal(msg["cancelled"])
+			isErr := cancelled || (hasExitCode && exitCode != 0)
+			if isErr {
+				if output == "" && cancelled {
+					output = "cancelled"
+				}
+				output = prefixError(output)
+			}
+			var out []adapter.Event
+			if cmdStr != "" {
+				argsJSON, _ := json.Marshal(map[string]any{"command": cmdStr})
+				out = append(out, adapter.Event{
+					Kind:      adapter.EventToolUse,
+					Tool:      "bash",
+					Text:      string(argsJSON),
+					Timestamp: ts,
+					Line:      ln,
+				})
+			}
+			out = append(out, adapter.Event{
+				Kind:      adapter.EventToolResult,
+				Tool:      "bash",
+				Text:      output,
+				Timestamp: ts,
+				Line:      ln,
+			})
+			return out
+
+		case "pythonExecution":
+			codeStr := strVal(msg["code"])
+			output := strVal(msg["output"])
+			exitCode, hasExitCode := intVal(msg["exitCode"])
+			cancelled := boolVal(msg["cancelled"])
+			isErr := cancelled || (hasExitCode && exitCode != 0)
+			if isErr {
+				if output == "" && cancelled {
+					output = "cancelled"
+				}
+				output = prefixError(output)
+			}
+			var out []adapter.Event
+			if codeStr != "" {
+				argsJSON, _ := json.Marshal(map[string]any{"code": codeStr})
+				out = append(out, adapter.Event{
+					Kind:      adapter.EventToolUse,
+					Tool:      "python",
+					Text:      string(argsJSON),
+					Timestamp: ts,
+					Line:      ln,
+				})
+			}
+			out = append(out, adapter.Event{
+				Kind:      adapter.EventToolResult,
+				Tool:      "python",
+				Text:      output,
+				Timestamp: ts,
+				Line:      ln,
+			})
+			return out
+
+		case "branchSummary":
+			summary := firstNonEmpty(strVal(msg["summary"]), extractMessageText(msg["content"]))
+			if summary == "" {
+				return nil
+			}
+			return []adapter.Event{{
+				Kind:      adapter.EventCompactSummary,
+				Tool:      "branch_summary",
+				Text:      summary,
+				Timestamp: ts,
+				Line:      ln,
+			}}
+
+		case "compactionSummary":
+			summary := firstNonEmpty(strVal(msg["summary"]), strVal(msg["shortSummary"]), extractMessageText(msg["content"]))
+			if summary == "" {
+				return nil
+			}
+			return []adapter.Event{{
+				Kind:      adapter.EventCompactSummary,
+				Text:      summary,
+				Timestamp: ts,
+				Line:      ln,
+			}}
+
+		case "custom", "hookMessage":
+			toolLabel := firstNonEmpty(strVal(msg["customType"]), role)
+			text := extractMessageText(msg["content"])
+			if text == "" {
+				text = extractCustomDetailsText(msg["details"])
+			}
+			paths := extractPaths(msg["details"])
+			if text == "" && len(paths) == 0 {
+				return nil
+			}
+			return []adapter.Event{{
+				Kind:      adapter.EventOther,
+				Tool:      toolLabel,
+				Text:      text,
+				Paths:     paths,
+				Timestamp: ts,
+				Line:      ln,
+			}}
+
+		case "fileMention":
+			paths, summary := extractFileMention(msg["files"])
+			if len(paths) == 0 && summary == "" {
+				return nil
+			}
+			return []adapter.Event{{
+				Kind:      adapter.EventOther,
+				Tool:      "fileMention",
+				Text:      summary,
 				Paths:     paths,
 				Timestamp: ts,
 				Line:      ln,
@@ -653,15 +1091,30 @@ func parseRecord(rec map[string]any, lineNum int, sess *adapter.Session, calls m
 			Line:      ln,
 		}}
 
+	case "custom":
+		customType := firstNonEmpty(strVal(rec["customType"]), "custom")
+		text := ""
+		if rec["data"] != nil {
+			text = formatArgs(rec["data"])
+		}
+		return []adapter.Event{{
+			Kind:      adapter.EventOther,
+			Tool:      customType,
+			Text:      text,
+			Timestamp: ts,
+			Line:      ln,
+		}}
+
 	case "custom_message":
 		text := extractMessageText(rec["content"])
 		if text == "" {
-			text = strVal(rec["text"])
+			text = firstNonEmpty(strVal(rec["text"]), extractCustomDetailsText(rec["details"]))
 		}
 		return []adapter.Event{{
 			Kind:      adapter.EventOther,
 			Tool:      firstNonEmpty(strVal(rec["customType"]), "custom_message"),
 			Text:      text,
+			Paths:     extractPaths(rec["details"]),
 			Timestamp: ts,
 			Line:      ln,
 		}}
@@ -676,17 +1129,39 @@ func parseRecord(rec map[string]any, lineNum int, sess *adapter.Session, calls m
 			Line:      ln,
 		}}
 
+	case "title_change":
+		if t := strVal(rec["title"]); t != "" {
+			sess.Title = t
+		}
+		return []adapter.Event{{
+			Kind:      adapter.EventOther,
+			Tool:      "title_change",
+			Text:      strVal(rec["title"]),
+			Timestamp: ts,
+			Line:      ln,
+		}}
+
 	case "session_init":
 		if cwd := strVal(rec["cwd"]); cwd != "" && sess.Cwd == "" {
 			sess.Cwd = cwd
 		}
-		if m := strVal(rec["model"]); m != "" && sess.Model == "" {
+		if m := firstNonEmpty(strVal(rec["resolvedModel"]), strVal(rec["model"])); m != "" && sess.Model == "" {
 			sess.Model = m
+		}
+		initText := strVal(rec["cwd"])
+		if initText == "" {
+			ag := strVal(rec["agent"])
+			tk := strVal(rec["task"])
+			if ag != "" && tk != "" {
+				initText = fmt.Sprintf("[%s] %s", ag, tk)
+			} else {
+				initText = firstNonEmpty(tk, ag)
+			}
 		}
 		return []adapter.Event{{
 			Kind:      adapter.EventOther,
 			Tool:      "session_init",
-			Text:      strVal(rec["cwd"]),
+			Text:      initText,
 			Timestamp: ts,
 			Line:      ln,
 		}}
@@ -711,7 +1186,7 @@ func parseRecord(rec map[string]any, lineNum int, sess *adapter.Session, calls m
 		}}
 
 	case "thinking_level_change":
-		level := firstNonEmpty(strVal(rec["thinkingLevel"]), strVal(rec["level"]))
+		level := firstNonEmpty(strVal(rec["thinkingLevel"]), strVal(rec["configured"]), strVal(rec["level"]))
 		return []adapter.Event{{
 			Kind:      adapter.EventOther,
 			Tool:      "thinking_level_change",
@@ -722,10 +1197,81 @@ func parseRecord(rec map[string]any, lineNum int, sess *adapter.Session, calls m
 
 	case "service_tier_change":
 		tier := firstNonEmpty(strVal(rec["serviceTier"]), strVal(rec["tier"]))
+		if tier == "" && rec["serviceTier"] != nil {
+			tier = formatArgs(rec["serviceTier"])
+		}
 		return []adapter.Event{{
 			Kind:      adapter.EventOther,
 			Tool:      "service_tier_change",
 			Text:      tier,
+			Timestamp: ts,
+			Line:      ln,
+		}}
+
+	case "model_usage":
+		purpose := strVal(rec["purpose"])
+		model := strVal(rec["model"])
+		txt := firstNonEmpty(purpose, model)
+		if purpose != "" && model != "" {
+			txt = purpose + ":" + model
+		}
+		return []adapter.Event{{
+			Kind:      adapter.EventOther,
+			Tool:      "model_usage",
+			Text:      txt,
+			Timestamp: ts,
+			Line:      ln,
+		}}
+
+	case "model_preset":
+		return []adapter.Event{{
+			Kind:      adapter.EventOther,
+			Tool:      "model_preset",
+			Text:      strVal(rec["preset"]),
+			Timestamp: ts,
+			Line:      ln,
+		}}
+
+	case "sampling_change":
+		return []adapter.Event{{
+			Kind:      adapter.EventOther,
+			Tool:      "sampling_change",
+			Text:      formatArgs(rec["sampling"]),
+			Timestamp: ts,
+			Line:      ln,
+		}}
+
+	case "mode_change":
+		return []adapter.Event{{
+			Kind:      adapter.EventOther,
+			Tool:      "mode_change",
+			Text:      strVal(rec["mode"]),
+			Timestamp: ts,
+			Line:      ln,
+		}}
+
+	case "reset_boundary":
+		return []adapter.Event{{
+			Kind:      adapter.EventOther,
+			Tool:      "reset_boundary",
+			Text:      "reset",
+			Timestamp: ts,
+			Line:      ln,
+		}}
+
+	case "ttsr_injection":
+		var rules []string
+		if list, ok := rec["injectedRules"].([]any); ok {
+			for _, item := range list {
+				if s := strVal(item); s != "" {
+					rules = append(rules, s)
+				}
+			}
+		}
+		return []adapter.Event{{
+			Kind:      adapter.EventOther,
+			Tool:      "ttsr_injection",
+			Text:      strings.Join(rules, ", "),
 			Timestamp: ts,
 			Line:      ln,
 		}}
@@ -775,6 +1321,14 @@ func parseAssistantContent(content any, ts string, ln *int, calls map[string]too
 						Line:      ln,
 					})
 				}
+			case "redactedThinking", "redacted_thinking":
+				out = append(out, adapter.Event{
+					Kind:      adapter.EventOther,
+					Tool:      "redacted_thinking",
+					Text:      "[redacted thinking]",
+					Timestamp: ts,
+					Line:      ln,
+				})
 			case "toolCall", "tool_use":
 				name := firstNonEmpty(strVal(block["name"]), strVal(block["tool"]), "unknown")
 				args := block["arguments"]
@@ -798,6 +1352,70 @@ func parseAssistantContent(content any, ts string, ln *int, calls map[string]too
 					Timestamp: ts,
 					Line:      ln,
 				})
+			case "anthropicServerTool":
+				if inner, ok := block["block"].(map[string]any); ok {
+					innerType := strVal(inner["type"])
+					switch innerType {
+					case "server_tool_use":
+						name := firstNonEmpty(strVal(inner["name"]), "server_tool")
+						argsText := formatArgs(inner["input"])
+						if callID := strVal(inner["id"]); callID != "" && calls != nil {
+							calls[callID] = toolCallMeta{name: name}
+						}
+						out = append(out, adapter.Event{
+							Kind:      adapter.EventToolUse,
+							Tool:      name,
+							Text:      argsText,
+							Timestamp: ts,
+							Line:      ln,
+						})
+					default:
+						name := firstNonEmpty(innerType, "server_tool_result")
+						if callID := strVal(inner["tool_use_id"]); callID != "" && calls != nil {
+							if meta, ok := calls[callID]; ok && meta.name != "" {
+								name = meta.name
+							}
+						}
+						resText := extractMessageText(inner["content"])
+						if resText == "" && inner["content"] != nil {
+							resText = formatArgs(inner["content"])
+						}
+						out = append(out, adapter.Event{
+							Kind:      adapter.EventToolResult,
+							Tool:      name,
+							Text:      resText,
+							Timestamp: ts,
+							Line:      ln,
+						})
+					}
+				}
+			case "image", "document", "audio", "video":
+				if desc := describeMediaBlock(block); desc != "" {
+					out = append(out, adapter.Event{
+						Kind:      adapter.EventAssistantReply,
+						Text:      desc,
+						Timestamp: ts,
+						Line:      ln,
+					})
+				}
+			case "fallback":
+				fromModel := ""
+				toModel := ""
+				if fm, ok := block["from"].(map[string]any); ok {
+					fromModel = strVal(fm["model"])
+				}
+				if tm, ok := block["to"].(map[string]any); ok {
+					toModel = strVal(tm["model"])
+				}
+				if fromModel != "" || toModel != "" {
+					out = append(out, adapter.Event{
+						Kind:      adapter.EventOther,
+						Tool:      "fallback",
+						Text:      strings.TrimSpace(fromModel + " -> " + toModel),
+						Timestamp: ts,
+						Line:      ln,
+					})
+				}
 			}
 		}
 		return out
@@ -806,20 +1424,28 @@ func parseAssistantContent(content any, ts string, ln *int, calls map[string]too
 	}
 }
 
-// FormatTitleSlot formats a fixed-width 256-byte OMP title line ending with '\n'.
+// FormatTitleSlot formats a fixed-width 256-byte OMP v19.6.1 title line ending
+// with '\n', matching session-title-slot.ts (`v: 1`, `updatedAt`, `pad`).
 func FormatTitleSlot(title string) string {
 	// Strip NULs, invalid UTF-8, and collapse newlines/tabs so it stays single-line JSON.
 	title = strings.ToValidUTF8(strings.ReplaceAll(title, "\x00", ""), "")
 	title = strings.Join(strings.Fields(title), " ")
+	updatedAt := time.Now().UTC().Format(time.RFC3339)
 
 	type titleRecord struct {
-		Type  string `json:"type"`
-		Title string `json:"title"`
+		Type      string `json:"type"`
+		V         int    `json:"v"`
+		Title     string `json:"title"`
+		UpdatedAt string `json:"updatedAt"`
+		Pad       string `json:"pad"`
 	}
-	encode := func(t string) []byte {
+	encode := func(t, pad string) []byte {
 		b, _ := json.Marshal(titleRecord{
-			Type:  "title",
-			Title: t,
+			Type:      "title",
+			V:         1,
+			Title:     t,
+			UpdatedAt: updatedAt,
+			Pad:       pad,
 		})
 		return b
 	}
@@ -830,27 +1456,26 @@ func FormatTitleSlot(title string) string {
 		runes = runes[:maxJSON]
 	}
 
-	raw := encode(string(runes))
+	raw := encode(string(runes), "")
 	for len(raw) > maxJSON && len(runes) > 0 {
 		runes = runes[:len(runes)-1]
-		raw = encode(string(runes))
+		raw = encode(string(runes), "")
 	}
 	if len(raw) > maxJSON {
-		raw = encode("")
+		runes = nil
+		raw = encode("", "")
 	}
 
-	var buf bytes.Buffer
-	buf.Grow(TitleSlotBytes)
-	buf.Write(raw)
-	for buf.Len() < maxJSON {
-		buf.WriteByte(' ')
+	padBytes := maxJSON - len(raw)
+	if padBytes < 0 {
+		padBytes = 0
 	}
-	buf.WriteByte('\n')
-	return buf.String()
+	finalJSON := encode(string(runes), strings.Repeat(" ", padBytes))
+	return string(finalJSON) + "\n"
 }
 
-// Render converts a Session IR into valid OMP JSONL with:
-//  1. 256-byte fixed-width {"type":"title",...} slot
+// Render converts a Session IR into valid OMP v19.6.1 JSONL with:
+//  1. 256-byte fixed-width {"type":"title","v":1,...,"pad":"..."} slot
 //  2. {"type":"session","version":3,...} header
 //  3. Tree-linked entries (id / parentId)
 func (a *Adapter) Render(session *adapter.Session) ([]byte, error) {
@@ -880,6 +1505,9 @@ func (a *Adapter) Render(session *adapter.Session) ([]byte, error) {
 		"timestamp": now,
 		"cwd":       session.Cwd,
 	}
+	if title != "" {
+		hdr["title"] = title
+	}
 	if err := writeJSONLine(&buf, hdr); err != nil {
 		return nil, err
 	}
@@ -888,14 +1516,35 @@ func (a *Adapter) Render(session *adapter.Session) ([]byte, error) {
 	nextNodeID := func(idx int) string {
 		return fmt.Sprintf("n%06d", idx)
 	}
+	type pendingCall struct {
+		id   string
+		tool string
+	}
+	var pendingCalls []pendingCall
 	var lastCallID string
 	nodeIdx := 0
+
+	popCallID := func(toolName string) string {
+		for i, pc := range pendingCalls {
+			if toolName == "" || pc.tool == toolName {
+				pendingCalls = append(pendingCalls[:i], pendingCalls[i+1:]...)
+				return pc.id
+			}
+		}
+		if len(pendingCalls) > 0 {
+			id := pendingCalls[0].id
+			pendingCalls = pendingCalls[1:]
+			return id
+		}
+		return lastCallID
+	}
 
 	for _, ev := range session.Events {
 		ts := ev.Timestamp
 		if ts == "" {
 			ts = now
 		}
+		msgTS := parseTimestampMs(ts)
 
 		var rec map[string]any
 		switch ev.Kind {
@@ -905,10 +1554,11 @@ func (a *Adapter) Render(session *adapter.Session) ([]byte, error) {
 			msg := map[string]any{
 				"role":      "user",
 				"content":   []map[string]any{{"type": "text", "text": ev.Text}},
-				"timestamp": ts,
+				"timestamp": msgTS,
 			}
 			if ev.Kind == adapter.EventUserInterjection {
 				msg["interjection"] = true
+				msg["steering"] = true
 			}
 			rec = map[string]any{
 				"type":      "message",
@@ -925,7 +1575,7 @@ func (a *Adapter) Render(session *adapter.Session) ([]byte, error) {
 			msg := map[string]any{
 				"role":      "assistant",
 				"content":   []map[string]any{{"type": "text", "text": ev.Text}},
-				"timestamp": ts,
+				"timestamp": msgTS,
 			}
 			if session.Model != "" {
 				msg["model"] = session.Model
@@ -952,6 +1602,7 @@ func (a *Adapter) Render(session *adapter.Session) ([]byte, error) {
 					toolName = "unknown"
 				}
 			}
+			pendingCalls = append(pendingCalls, pendingCall{id: callID, tool: toolName})
 			args := parseArgsForRender(ev.Text, ev.Paths)
 			msg := map[string]any{
 				"role": "assistant",
@@ -961,7 +1612,10 @@ func (a *Adapter) Render(session *adapter.Session) ([]byte, error) {
 					"name":      toolName,
 					"arguments": args,
 				}},
-				"timestamp": ts,
+				"timestamp": msgTS,
+			}
+			if session.Model != "" {
+				msg["model"] = session.Model
 			}
 			rec = map[string]any{
 				"type":      "message",
@@ -975,13 +1629,13 @@ func (a *Adapter) Render(session *adapter.Session) ([]byte, error) {
 		case adapter.EventToolResult:
 			nodeIdx++
 			id := nextNodeID(nodeIdx)
-			callID := lastCallID
-			if callID == "" {
-				callID = fmt.Sprintf("call_%06d", nodeIdx)
-			}
 			toolName := ev.Tool
 			if toolName == "" {
 				toolName = "unknown"
+			}
+			callID := popCallID(ev.Tool)
+			if callID == "" {
+				callID = fmt.Sprintf("call_%06d", nodeIdx)
 			}
 			isErr := false
 			resultText := ev.Text
@@ -998,10 +1652,12 @@ func (a *Adapter) Render(session *adapter.Session) ([]byte, error) {
 				"toolName":   toolName,
 				"content":    []map[string]any{{"type": "text", "text": resultText}},
 				"isError":    isErr,
-				"timestamp":  ts,
+				"timestamp":  msgTS,
 			}
-			if len(ev.Paths) > 0 {
+			if len(ev.Paths) == 1 {
 				msg["details"] = map[string]any{"path": ev.Paths[0]}
+			} else if len(ev.Paths) > 1 {
+				msg["details"] = map[string]any{"path": ev.Paths[0], "paths": ev.Paths}
 			}
 			rec = map[string]any{
 				"type":      "message",
@@ -1043,7 +1699,7 @@ func (a *Adapter) Render(session *adapter.Session) ([]byte, error) {
 }
 
 // Install writes a Session IR (or lossless raw bytes when sourceRuntime == "omp"
-// and raw != nil) into <sessions_dir>/--<cwd-slug>--/<ts>_<id>.jsonl.
+// and raw != nil) into <sessions_dir>/<encoded-cwd>/<ts>_<id>.jsonl.
 func (a *Adapter) Install(session *adapter.Session, raw []byte, sourceRuntime string, cwd string) (*adapter.Installed, error) {
 	if session == nil && len(raw) == 0 {
 		return nil, errors.New("omp: session and raw bytes are both empty")
@@ -1111,7 +1767,10 @@ func (a *Adapter) Install(session *adapter.Session, raw []byte, sourceRuntime st
 // RecordClass classifies a raw OMP JSONL record for tail settlement.
 func (a *Adapter) RecordClass(record map[string]any) adapter.RecordClass {
 	switch strVal(record["type"]) {
-	case "title", "thinking_level_change", "model_change", "service_tier_change", "usage", "label", "session_info", "leaf", "context_edit", "session_init":
+	case "title", "title_change", "thinking_level_change", "model_change", "service_tier_change",
+		"model_usage", "model_preset", "sampling_change", "mode_change", "reset_boundary",
+		"ttsr_injection", "credential_pin", "usage", "label", "session_info", "leaf",
+		"context_edit", "session_init":
 		return adapter.RecordMetadata
 	case "session", "message", "compaction", "branch_summary", "custom", "custom_message":
 		return adapter.RecordContent
@@ -1155,6 +1814,85 @@ func boolVal(v any) bool {
 	return false
 }
 
+func intVal(v any) (int, bool) {
+	switch n := v.(type) {
+	case float64:
+		if math.IsNaN(n) || math.IsInf(n, 0) {
+			return 0, false
+		}
+		return int(n), true
+	case int:
+		return n, true
+	case int64:
+		return int(n), true
+	case json.Number:
+		if iv, err := n.Int64(); err == nil {
+			return int(iv), true
+		}
+	}
+	return 0, false
+}
+
+func timestampVal(v any) string {
+	switch t := v.(type) {
+	case string:
+		return t
+	case float64:
+		if math.IsNaN(t) || math.IsInf(t, 0) || t <= 0 {
+			return ""
+		}
+		ms := int64(t)
+		if ms < 1e11 {
+			return time.Unix(ms, 0).UTC().Format(time.RFC3339Nano)
+		}
+		return time.UnixMilli(ms).UTC().Format(time.RFC3339Nano)
+	case int64:
+		if t <= 0 {
+			return ""
+		}
+		if t < 1e11 {
+			return time.Unix(t, 0).UTC().Format(time.RFC3339Nano)
+		}
+		return time.UnixMilli(t).UTC().Format(time.RFC3339Nano)
+	case json.Number:
+		if ms, err := t.Int64(); err == nil && ms > 0 {
+			if ms < 1e11 {
+				return time.Unix(ms, 0).UTC().Format(time.RFC3339Nano)
+			}
+			return time.UnixMilli(ms).UTC().Format(time.RFC3339Nano)
+		}
+	}
+	return ""
+}
+
+func parseTimestampMs(ts string) int64 {
+	if ts == "" {
+		return time.Now().UTC().UnixMilli()
+	}
+	if parsed, err := time.Parse(time.RFC3339Nano, ts); err == nil {
+		return parsed.UnixMilli()
+	}
+	if parsed, err := time.Parse(time.RFC3339, ts); err == nil {
+		return parsed.UnixMilli()
+	}
+	if ms, err := strconv.ParseInt(ts, 10, 64); err == nil {
+		return ms
+	}
+	return time.Now().UTC().UnixMilli()
+}
+
+func prefixError(text string) string {
+	trimmed := strings.TrimSpace(text)
+	lower := strings.ToLower(trimmed)
+	if trimmed == "" {
+		return "[error]"
+	}
+	if strings.HasPrefix(lower, "[error]") {
+		return text
+	}
+	return "[error] " + text
+}
+
 func firstNonEmpty(vals ...string) string {
 	for _, v := range vals {
 		if strings.TrimSpace(v) != "" {
@@ -1162,6 +1900,73 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+func describeMediaBlock(m map[string]any) string {
+	btype := strVal(m["type"])
+	mime := firstNonEmpty(strVal(m["mimeType"]), strVal(m["media_type"]), strVal(m["mime_type"]))
+	if mime == "" {
+		if src, ok := m["source"].(map[string]any); ok {
+			mime = firstNonEmpty(strVal(src["media_type"]), strVal(src["mimeType"]))
+		}
+	}
+	switch btype {
+	case "image":
+		if mime != "" {
+			return fmt.Sprintf("[image: %s]", mime)
+		}
+		return "[image]"
+	case "audio":
+		if src := strVal(m["sourcePath"]); src != "" && mime != "" {
+			return fmt.Sprintf("[audio: %s (%s)]", mime, src)
+		}
+		if mime != "" {
+			return fmt.Sprintf("[audio: %s]", mime)
+		}
+		return "[audio]"
+	case "video":
+		vid := firstNonEmpty(strVal(m["videoId"]), strVal(m["sourcePath"]))
+		if mime != "" && vid != "" {
+			return fmt.Sprintf("[video: %s (%s)]", mime, vid)
+		}
+		if mime != "" {
+			return fmt.Sprintf("[video: %s]", mime)
+		}
+		return "[video]"
+	case "document":
+		name := firstNonEmpty(strVal(m["title"]), strVal(m["name"]), strVal(m["filename"]))
+		if mime != "" && name != "" {
+			return fmt.Sprintf("[document: %s (%s)]", name, mime)
+		}
+		if name != "" {
+			return fmt.Sprintf("[document: %s]", name)
+		}
+		if mime != "" {
+			return fmt.Sprintf("[document: %s]", mime)
+		}
+		return "[document]"
+	default:
+		return ""
+	}
+}
+
+func extractImageDescriptors(v any) []string {
+	list, ok := v.([]any)
+	if !ok {
+		return nil
+	}
+	var out []string
+	for _, item := range list {
+		if m, ok := item.(map[string]any); ok {
+			if strVal(m["type"]) == "" {
+				m = map[string]any{"type": "image", "mimeType": m["mimeType"], "media_type": m["media_type"]}
+			}
+			if d := describeMediaBlock(m); d != "" {
+				out = append(out, d)
+			}
+		}
+	}
+	return out
 }
 
 func extractMessageText(content any) string {
@@ -1175,9 +1980,14 @@ func extractMessageText(content any) string {
 			if !ok {
 				continue
 			}
-			if strVal(m["type"]) == "text" {
+			switch strVal(m["type"]) {
+			case "text":
 				if t := strVal(m["text"]); t != "" {
 					parts = append(parts, t)
+				}
+			case "image", "document", "audio", "video":
+				if d := describeMediaBlock(m); d != "" {
+					parts = append(parts, d)
 				}
 			}
 		}
@@ -1185,6 +1995,90 @@ func extractMessageText(content any) string {
 	default:
 		return ""
 	}
+}
+
+func formatTaskDetailsSummary(details any) string {
+	m, ok := details.(map[string]any)
+	if !ok || m == nil {
+		return ""
+	}
+	results, ok := m["results"].([]any)
+	if !ok || len(results) == 0 {
+		return ""
+	}
+	var parts []string
+	for _, item := range results {
+		r, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		id := strVal(r["id"])
+		ag := strVal(r["agent"])
+		header := "[subagent"
+		if id != "" {
+			header += " " + id
+		}
+		if ag != "" {
+			header += " (" + ag + ")"
+		}
+		header += "]"
+
+		body := firstNonEmpty(strVal(r["output"]), strVal(r["error"]), strVal(r["stderr"]), strVal(r["assignment"]), strVal(r["task"]))
+		if outPath := strVal(r["outputPath"]); outPath != "" {
+			if body != "" {
+				body += " (artifact: " + outPath + ")"
+			} else {
+				body = "artifact: " + outPath
+			}
+		}
+		if body != "" {
+			parts = append(parts, header+" "+body)
+		} else {
+			parts = append(parts, header)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+func extractCustomDetailsText(details any) string {
+	m, ok := details.(map[string]any)
+	if !ok || m == nil {
+		return ""
+	}
+	if report := strVal(m["report"]); report != "" {
+		if ag := strVal(m["agentId"]); ag != "" {
+			return fmt.Sprintf("[%s] %s", ag, report)
+		}
+		return report
+	}
+	if work := strVal(m["work"]); work != "" {
+		if ag := strVal(m["agentId"]); ag != "" {
+			return fmt.Sprintf("[%s] %s", ag, work)
+		}
+		return work
+	}
+	return ""
+}
+
+func extractFileMention(v any) ([]string, string) {
+	list, ok := v.([]any)
+	if !ok || len(list) == 0 {
+		return nil, ""
+	}
+	var paths []string
+	var parts []string
+	for _, item := range list {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		p := strVal(m["path"])
+		if p != "" {
+			paths = append(paths, p)
+			parts = append(parts, "@"+p)
+		}
+	}
+	return mergePaths(paths), strings.Join(parts, ", ")
 }
 
 func formatArgs(args any) string {
@@ -1250,13 +2144,27 @@ func extractPaths(args any) []string {
 		seen[p] = struct{}{}
 		paths = append(paths, p)
 	}
-	for _, key := range []string{"path", "file_path", "filePath", "file", "target_file"} {
+	for _, key := range []string{"path", "file_path", "filePath", "file", "target_file", "outputPath", "patchPath", "sessionFile"} {
 		add(strVal(m[key]))
 	}
-	for _, listKey := range []string{"paths", "files"} {
+	for _, listKey := range []string{"paths", "files", "outputPaths", "nestedPatchPaths"} {
 		if list, ok := m[listKey].([]any); ok {
 			for _, item := range list {
 				add(strVal(item))
+			}
+		}
+	}
+	// OMP task toolResult details.results[] carries per-subagent outputPath / patchPath / nestedPatchPaths.
+	if results, ok := m["results"].([]any); ok {
+		for _, item := range results {
+			if rm, ok := item.(map[string]any); ok {
+				add(strVal(rm["outputPath"]))
+				add(strVal(rm["patchPath"]))
+				if np, ok := rm["nestedPatchPaths"].([]any); ok {
+					for _, p := range np {
+						add(strVal(p))
+					}
+				}
 			}
 		}
 	}

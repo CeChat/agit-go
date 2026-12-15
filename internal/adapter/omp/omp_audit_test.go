@@ -39,15 +39,19 @@ func TestAuditTitleSlotCJKTruncationAndNULPadding(t *testing.T) {
 			if !utf8.ValidString(slot) {
 				t.Fatalf("slot is not valid UTF-8 (split multi-byte rune): %q", slot)
 			}
-			var obj map[string]string
+			var obj map[string]any
 			if err := json.Unmarshal([]byte(strings.TrimRight(slot, " \n")), &obj); err != nil {
 				t.Fatalf("slot JSON invalid: %v (%q)", err, slot)
 			}
 			if obj["type"] != "title" {
-				t.Fatalf("slot type = %q, want title", obj["type"])
+				t.Fatalf("slot type = %v, want title", obj["type"])
 			}
-			if !utf8.ValidString(obj["title"]) {
-				t.Fatalf("decoded title is not valid UTF-8")
+			if v, ok := obj["v"].(float64); !ok || v != 1 {
+				t.Fatalf("slot v = %v, want 1", obj["v"])
+			}
+			titleStr, ok := obj["title"].(string)
+			if !ok || !utf8.ValidString(titleStr) {
+				t.Fatalf("decoded title is not valid UTF-8: %v", obj["title"])
 			}
 		})
 	}
