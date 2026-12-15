@@ -51,8 +51,8 @@ jobs:
           (cd "$WORK" && "$RUNNER_TEMP/bin/agit" --json doctor)
           (cd "$WORK" && "$RUNNER_TEMP/bin/agit" --json init ci/smoke)
           (cd "$WORK" && "$RUNNER_TEMP/bin/agit" --json status)
-          (cd "$WORK" && "$RUNNER_TEMP/bin/agit" --json scan)
-          (cd "$WORK" && "$RUNNER_TEMP/bin/agit" --json log)
+          (cd "$WORK" && "$RUNNER_TEMP/bin/agit" --json upgrade)
+          (cd "$WORK" && "$RUNNER_TEMP/bin/agit" --json rc capabilities)
 
           # Verify MCP stdio server responds to initialize and tools/list with all 8 tools
           MCP_OUT="$(
