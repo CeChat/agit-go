@@ -268,7 +268,7 @@ func addOpsCommands(root *cobra.Command, app *App) {
 }
 
 func buildMCPServer(app *App) *mcp.Server {
-	srv := mcp.NewServer("agit-go", Version)
+	srv := mcp.NewServer("aggo", Version)
 	RegisterAllMCPTools(srv, app)
 	return srv
 }

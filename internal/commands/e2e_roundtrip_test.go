@@ -737,7 +737,7 @@ func TestE2EMultiRuntimeRoundtrip(t *testing.T) {
 	if err := json.Unmarshal(parseRPC(0, 1), &initResp); err != nil {
 		t.Fatalf("unmarshal initialize result: %v", err)
 	}
-	if initResp.ProtocolVersion == "" || initResp.ServerInfo.Name != "agit-go" {
+	if initResp.ProtocolVersion == "" || initResp.ServerInfo.Name != "aggo" {
 		t.Fatalf("unexpected mcp initialize response: %+v", initResp)
 	}
 

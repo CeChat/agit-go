@@ -1,6 +1,6 @@
-# agent.md — Quick Entry Point for AI Agents
+# agent.md — Quick Entry Point for AI Agents (`aggo`)
 
-> Looking for the full handbook? Read **[`AGENTS.md`](AGENTS.md)** for complete P0 security invariants, layer rules, exit codes, `--json` contract, MCP tools, `omp` adapter rules, and extension checklists.
+> Looking for the full handbook for **aggo** (`github.com/CeChat/agit-go`)? Read **[`AGENTS.md`](AGENTS.md)** for complete P0 security invariants, layer rules, exit codes, `--json` contract, MCP tools, `omp` adapter rules, and extension checklists.
 
 ## Quick Commands (`Makefile` & Baseline: `90.9%+`, 34 Packages)
 
@@ -17,7 +17,7 @@ make fuzz
 # Cross-compile static binaries for all 5 release targets
 make cross-build
 
-# Build local CLI binary or test a single package
+# Build local aggo CLI binary or test a single package
 make build
 go test -race -v ./internal/adapter/omp/...
 ```
@@ -26,7 +26,7 @@ go test -race -v ./internal/adapter/omp/...
 
 ```mermaid
 flowchart LR
-    MAIN["cmd/agit/main.go"] --> CMD["internal/commands (Cobra CLI)"]
+    MAIN["cmd/aggo/main.go"] --> CMD["internal/commands (Cobra CLI)"]
     CMD --> DOM["internal/domain/* (Pure Logic, No Stdout)"]
     CMD --> UI["internal/ui & internal/tui"]
     CMD --> MCP["internal/mcp (Stdio JSON-RPC 2.0)"]
@@ -41,9 +41,9 @@ flowchart LR
 - **Vault Crypto (`privacy`)**: Always bind vault encryption/decryption with `vaultAAD` (`"agit-secret-vault-v1"`) via `DecryptEnvelopeWithAAD`, and enforce the PBKDF2 iteration floor (`minPBKDF2Iterations = 10_000`, default `210_000`).
 - **Adapter Safety (all 16 adapters)**: Protect `adapter.Register` / lookups with `sync.RWMutex`, sanitize `sessionID` against path traversal in `Install()`, and guard against `nil` `session` during cross-runtime `Install()`.
 - **Push Protection**: Never commit contiguous synthetic secret literals in `*_test.go` or docs; concatenate prefixes/bodies (e.g. `"ghp_" + "abc..."`) so GitHub Push Protection passes.
-- **Layering**: `cmd/agit` -> `internal/commands` -> `internal/domain` -> `internal/adapter` -> `internal/infra`. Zero stdout/stderr writes in `internal/domain/`.
+- **Layering**: `cmd/aggo` -> `internal/commands` -> `internal/domain` -> `internal/adapter` -> `internal/infra`. Zero stdout/stderr writes in `internal/domain/`.
 - **OMP (`oh-my-pi`)**: Preserve the exact 256-byte `title` slot (`TitleSlotBytes = 256`), `id`/`parentId` tree reconstruction, and `OMP_PROFILE` > `PI_CODING_AGENT_DIR` > `~/.omp/agent` precedence.
-- **Machine-Readable CLI**: Use `agit --json <cmd>` for structured `cli-output` v2 envelopes and semantic exit codes `0`..`8`.
+- **Machine-Readable CLI**: Use `aggo --json <cmd>` for structured `cli-output` v2 envelopes and semantic exit codes `0`..`8`.
 
 ## Documentation Index
 
@@ -51,5 +51,5 @@ flowchart LR
 - **[`README.md`](README.md)** — Project overview, installer, 16-runtime capability matrix, release contract
 - **[`docs/architecture.md`](docs/architecture.md)** — Layered architecture, Git storage layout, hash chain, IR & CI/Release pipelines
 - **[`docs/omp-guide.md`](docs/omp-guide.md)** — First-class `omp` (`oh-my-pi`) integration, hooks, and RC supervision
-- **[`docs/commands.md`](docs/commands.md)** — Complete CLI command reference (including `agit upgrade --check`), exit codes, and JSON output examples
+- **[`docs/commands.md`](docs/commands.md)** — Complete CLI command reference (including `aggo upgrade --check`), exit codes, and JSON output examples
 - **[`docs/privacy-and-rc.md`](docs/privacy-and-rc.md)** — Secret scanning, AES-256-GCM envelopes, and `agitd` RC daemon

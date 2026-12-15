@@ -2,8 +2,8 @@
 set -eu
 
 REPO="CeChat/agit-go"
-BIN_NAME="agit"
-INSTALL_DIR="${AGIT_INSTALL_DIR:-$HOME/.local/bin}"
+BIN_NAME="aggo"
+INSTALL_DIR="${AGGO_INSTALL_DIR:-${AGIT_INSTALL_DIR:-$HOME/.local/bin}}"
 
 say() {
     printf '%s\n' "$*"
@@ -67,19 +67,24 @@ detect_target() {
 }
 
 resolve_release() {
-    if [ -n "${AGIT_VERSION:-}" ]; then
-        case "$AGIT_VERSION" in
+    requested_version="${AGGO_VERSION:-${AGIT_VERSION:-}}"
+    if [ -n "$requested_version" ]; then
+        case "$requested_version" in
+            aggo-v*)
+                TAG="$requested_version"
+                VERSION="${requested_version#aggo-v}"
+                ;;
             agit-v*)
-                TAG="$AGIT_VERSION"
-                VERSION="${AGIT_VERSION#agit-v}"
+                TAG="$requested_version"
+                VERSION="${requested_version#agit-v}"
                 ;;
             v*)
-                TAG="$AGIT_VERSION"
-                VERSION="${AGIT_VERSION#v}"
+                TAG="$requested_version"
+                VERSION="${requested_version#v}"
                 ;;
             *)
-                TAG="v$AGIT_VERSION"
-                VERSION="$AGIT_VERSION"
+                TAG="v$requested_version"
+                VERSION="$requested_version"
                 ;;
         esac
         return
@@ -91,6 +96,7 @@ resolve_release() {
     [ -n "$TAG" ] || err "could not determine latest release tag from GitHub API"
 
     case "$TAG" in
+        aggo-v*) VERSION="${TAG#aggo-v}" ;;
         agit-v*) VERSION="${TAG#agit-v}" ;;
         v*)      VERSION="${TAG#v}" ;;
         *)       VERSION="$TAG" ;;
@@ -143,7 +149,7 @@ main() {
     target="$(detect_target)"
     resolve_release
 
-    archive="agit-go-${VERSION}-${target}.tar.gz"
+    archive="aggo-${VERSION}-${target}.tar.gz"
     base_url="https://github.com/$REPO/releases/download/$TAG"
 
     tmpdir="$(mktemp -d)"

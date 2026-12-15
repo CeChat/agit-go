@@ -137,7 +137,7 @@ func runExecuteCaptured(t *testing.T, args ...string) (int, string, string) {
 		t.Fatal(err)
 	}
 
-	os.Args = append([]string{"agit"}, args...)
+	os.Args = append([]string{"aggo"}, args...)
 	os.Stdout = wOut
 	os.Stderr = wErr
 
@@ -183,7 +183,7 @@ func TestRootExecute_ExitCodesPlainAndJSON(t *testing.T) {
 		if err := json.Unmarshal([]byte(stdout), &env); err != nil {
 			t.Fatalf("decode json: %v\n%s", err, stdout)
 		}
-		if env.Schema != ui.JSONSchemaName || !env.OK || env.ExitCode != 0 || env.Category != "ok" {
+		if env.Schema != ui.JSONSchemaName || env.Command != "aggo" || !env.OK || env.ExitCode != 0 || env.Category != "ok" {
 			t.Fatalf("unexpected ok envelope: %+v", env)
 		}
 	})
@@ -295,7 +295,7 @@ func TestRootExecute_ExitCodesPlainAndJSON(t *testing.T) {
 			if count == 0 {
 				t.Fatalf("expected JSON envelope on stdout, got %q", stdout)
 			}
-			if env.Schema != ui.JSONSchemaName || env.OK || env.ExitCode != tc.wantCode.Int() || env.Category != tc.wantCode.String() || env.Error == "" {
+			if env.Schema != ui.JSONSchemaName || env.Command != "aggo" || env.OK || env.ExitCode != tc.wantCode.Int() || env.Category != tc.wantCode.String() || env.Error == "" {
 				t.Fatalf("unexpected error JSON envelope: %+v", env)
 			}
 		})

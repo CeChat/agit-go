@@ -1,15 +1,17 @@
-# AGENTS.md — AI Coding Agent Handbook for `agit-go`
+# AGENTS.md — AI Coding Agent Handbook for `aggo`
 
-> Authoritative engineering and operational handbook for AI coding agents (`omp` / `oh-my-pi`, Claude Code, Codex, OpenCode, Pi, Gemini CLI, etc.) working **on** or **with** `github.com/CeChat/agit-go`.
+> Authoritative engineering and operational handbook for AI coding agents (`omp` / `oh-my-pi`, Claude Code, Codex, OpenCode, Pi, Gemini CLI, etc.) working **on** or **with** **aggo** (`github.com/CeChat/agit-go`), the Go implementation of Agent-Git.
 
 ---
 
 ## 1. Quick-Reference Metadata
 
 ```yaml
+software: aggo
+binary: aggo
 module: github.com/CeChat/agit-go
 go_version: "1.24+" # go.mod toolchain: 1.27.5
-entrypoint: cmd/agit/main.go
+entrypoint: cmd/aggo/main.go
 cli_version: "0.3.0-go"
 packages_tested: 34
 whitebox_coverage_baseline: "90.9%+"
@@ -34,9 +36,9 @@ Current quality baseline: **90.9%+ white-box statement coverage across 34 packag
 | White-box coverage report (34 packages) | `make cover` |
 | Run fuzz tests | `make fuzz` |
 | Cross-compile all 5 static release targets | `make cross-build` |
-| Local binary build | `make build` (`go build -o agit ./cmd/agit`) |
+| Local binary build | `make build` (`go build -o aggo ./cmd/aggo`) |
 | Single package test | `go test -race -v ./internal/adapter/omp/...` |
-| Production stripped build | `CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o dist/agit ./cmd/agit` |
+| Production stripped build | `CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o dist/aggo ./cmd/aggo` |
 
 ### CI & Release Matrix (`.github/workflows/ci.yml` & `.github/workflows/release.yml`)
 
@@ -44,7 +46,7 @@ Current quality baseline: **90.9%+ white-box statement coverage across 34 packag
 | :--- | :--- | :--- | :--- |
 | `ci.yml` / `test` | `ubuntu-latest` | Go from `go.mod` | `go vet ./...` -> `go test -race -count=1 ./...` -> CLI (`--version`, `doctor`, `init`, `status`, `upgrade`, `rc capabilities`) & 8-tool MCP stdio contract smoke test |
 | `ci.yml` / `build` | `ubuntu-latest` | 5 static targets: `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `x86_64-apple-darwin`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc` | `CGO_ENABLED=0 go build -trimpath -ldflags="-s -w"` -> `file`/`objdump -T` arch & zero-`GLIBC_` check -> Docker/QEMU smoke test on `alpine:3`, `debian:11`, `ubuntu:24.04` |
-| `release.yml` / `source` -> `build` -> `release` | `ubuntu-latest` | Triggered on `v*` / `agit-v*` tags or `workflow_dispatch` (`build_only` supported) | Immutable commit & semver/prerelease resolution -> 5-target static build with `-X internal/commands.Version=<VERSION>` + arch/linkage + 3-distro container smoke test -> package `agit-<VERSION>-<target>.tar.gz` + `SHA256SUMS` (5 lines) -> GitHub Release + `prerelease`/`make_latest` PATCH |
+| `release.yml` / `source` -> `build` -> `release` | `ubuntu-latest` | Triggered on `v*` / `agit-v*` tags or `workflow_dispatch` (`build_only` supported) | Immutable commit & semver/prerelease resolution -> 5-target static build with `-X internal/commands.Version=<VERSION>` + arch/linkage + 3-distro container smoke test -> package `aggo-<VERSION>-<target>.tar.gz` (containing `aggo` / `aggo.exe`) + `SHA256SUMS` (5 lines) -> GitHub Release + `prerelease`/`make_latest` PATCH |
 
 ---
 
@@ -52,7 +54,7 @@ Current quality baseline: **90.9%+ white-box statement coverage across 34 packag
 
 | Path | Responsibility |
 | :--- | :--- |
-| `cmd/agit/main.go` | Process entry point: calls `all.RegisterAll()` then `os.Exit(commands.Execute())`. |
+| `cmd/aggo/main.go` | Process entry point: calls `all.RegisterAll()` then `os.Exit(commands.Execute())`. |
 | `internal/commands/` | Cobra CLI command tree (`root.go`, `auth.go`, `repos.go`, `session.go`, `run.go`, `inspect.go`, `view_ctx.go`, `merge.go`, `security.go`, `ops.go`, `analytics.go`, `hub_collab.go`, `mcp_tools.go`) + E2E & parity tests. |
 | `internal/domain/` | Pure business logic with **zero stdout/stderr writes**: `install`, `meta`, `privacy`, `query`, `redact`, `refs`, `repo`, `secrets`, `storage`, `store`, `text`, `transcript`, `turn`, `workspace`. |
 | `internal/adapter/` | Unified Session IR (`types.go`), thread-safe global registry (`Register`, `Get`, `Normalize`, `All`), and 16 runtime adapters: `omp`, `pi`, `claudecode`, `codex`, `opencode`, `geminicli`, `antigravity` (CLI + IDE), `extra` (8 runtimes), wired in `all/all.go`. |
@@ -72,7 +74,7 @@ Current quality baseline: **90.9%+ white-box statement coverage across 34 packag
 
 ```mermaid
 flowchart TD
-    CMD["cmd/agit (main.go)"] --> CLI["internal/commands (Cobra CLI + MCP wiring)"]
+    CMD["cmd/aggo (main.go)"] --> CLI["internal/commands (Cobra CLI + MCP wiring)"]
     CLI --> UI["internal/ui & internal/tui (stdout/stderr & JSON envelope)"]
     CLI --> DOM["internal/domain/* (Pure business logic, ZERO stdout)"]
     CLI --> HUB["internal/hub (Hub HTTP/Git client)"]
@@ -105,7 +107,7 @@ Future AI agents and contributors MUST preserve every invariant below — each i
 
 ### Architectural Rules
 
-1. **Dependency direction**: `cmd/agit` -> `internal/commands` -> `internal/domain` -> `internal/adapter` -> `internal/infra`. Lower layers MUST NOT import higher layers (e.g. `internal/domain/*` never imports `internal/commands` or `internal/ui`).
+1. **Dependency direction**: `cmd/aggo` -> `internal/commands` -> `internal/domain` -> `internal/adapter` -> `internal/infra`. Lower layers MUST NOT import higher layers (e.g. `internal/domain/*` never imports `internal/commands` or `internal/ui`).
 2. **Zero stdout/stderr in `internal/domain/`**: Domain packages must never call `fmt.Print*`, `log.Print*`, or write directly to `os.Stdout`/`os.Stderr`. Return typed values and errors; let `internal/commands` and `internal/ui` format human or `--json` output.
 3. **Atomic private state writes**: Sensitive state files (`config.json`, `credentials.json`, `signing.key`, `vault.key`, `secret-vault.json`, `daemon.json`) MUST use `infra.WriteStateFile` (`0700` dir, `0600` temp file + `os.Rename`).
 4. **Never serialize raw secrets**: `secrets.Finding.Match` carries `json:"-"` and `privacy.Vault.List()` strips raw `Value`. Keep this invariant in all new structs and JSON envelopes.
@@ -124,7 +126,7 @@ Future AI agents and contributors MUST preserve every invariant below — each i
 | `4` | `exitcode.Precondition` | `precondition` | Missing workspace binding, unadopted session, or unmet prerequisite. |
 | `5` | `exitcode.Auth` | `auth` | Not signed in or Hub credential verification failed. |
 | `6` | `exitcode.Network` | `network` | Hub HTTP/Git network or transport failure. |
-| `7` | `exitcode.Policy` | `policy` | Security/privacy policy block (e.g. `agit scan --fail` found secrets). |
+| `7` | `exitcode.Policy` | `policy` | Security/privacy policy block (e.g. `aggo scan --fail` found secrets). |
 | `8` | `exitcode.Interactive` | `interactive` | Ambiguous target requiring interactive selection in non-interactive mode (e.g. multiple adopted sessions without `--session`). |
 
 ---
@@ -151,7 +153,7 @@ On failure (`ok: false`), `data` is omitted and `error` contains the diagnostic 
 {
   "schema": "cli-output",
   "schema_version": 2,
-  "command": "agit",
+  "command": "aggo",
   "ok": false,
   "exit_code": 7,
   "category": "policy",
@@ -163,9 +165,9 @@ On failure (`ok: false`), `data` is omitted and `error` contains the diagnostic 
 
 ---
 
-## 6. MCP Server & All 8 Tools (`agit mcp`)
+## 6. MCP Server & All 8 Tools (`aggo mcp`)
 
-`agit mcp` runs a newline-delimited stdio **JSON-RPC 2.0** MCP server (`internal/mcp/server.go`, protocol version `2025-03-26`) supporting `initialize`, `ping`, `notifications/initialized`, `tools/list`, and `tools/call`. All 8 tools are registered in `internal/commands/mcp_tools.go`:
+`aggo mcp` runs a newline-delimited stdio **JSON-RPC 2.0** MCP server (`internal/mcp/server.go`, protocol version `2025-03-26`) supporting `initialize`, `ping`, `notifications/initialized`, `tools/list`, and `tools/call`. All 8 tools are registered in `internal/commands/mcp_tools.go` and retain their `agit_*` names for Agent-Git MCP protocol compatibility:
 
 | Tool Name | Purpose | Key Input Parameters |
 | :--- | :--- | :--- |
@@ -198,12 +200,12 @@ On failure (`ok: false`), `data` is omitted and `error` contains the diagnostic 
 4. **Lossless native install vs. cross-runtime render**:
    - `Install()` writes raw bytes verbatim when `sourceRuntime == "omp"` and `len(raw) > 0`; otherwise renders a fresh OMP JSONL via `Render()` with the 256-byte title slot, `version: 3` session header, and `n000001`..`nNNNNNN` linked nodes.
    - `sessionID` is sanitized against path traversal and `nil` `session` inputs fail cleanly without panicking.
-5. **Skill & hook setup (`agit setup --runtime omp`)**:
-   - Writes `<agent_dir>/skills/agit/SKILL.md` AND `<agent_dir>/extensions/agit-hook.mjs` (listening on `agent_end` and `turn_end`, spawning detached `agit hooks stop --runtime omp`).
+5. **Skill & hook setup (`aggo setup --runtime omp`)**:
+   - Writes `<agent_dir>/skills/agit/SKILL.md` AND `<agent_dir>/extensions/agit-hook.mjs` (listening on `agent_end` and `turn_end`, spawning detached `aggo hooks stop --runtime omp`).
 
 ---
 
-## 8. Checklists for Extending `agit-go`
+## 8. Checklists for Extending `aggo`
 
 ### Adding a New Runtime Adapter
 

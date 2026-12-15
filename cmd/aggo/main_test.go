@@ -16,13 +16,13 @@ import (
 	"github.com/CeChat/agit-go/internal/ui"
 )
 
-func buildAgitBinary(t *testing.T) string {
+func buildAggoBinary(t *testing.T) string {
 	t.Helper()
-	binPath := filepath.Join(t.TempDir(), "agit")
+	binPath := filepath.Join(t.TempDir(), "aggo")
 	cmd := exec.Command("go", "build", "-o", binPath, ".")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("go build cmd/agit failed: %v\n%s", err, string(out))
+		t.Fatalf("go build cmd/aggo failed: %v\n%s", err, string(out))
 	}
 	return binPath
 }
@@ -103,7 +103,7 @@ func writeOMPSession(t *testing.T, dir, sessionID, cwd, prompt string) string {
 }
 
 func TestMainBinaryExitCodesPlainAndJSON(t *testing.T) {
-	bin := buildAgitBinary(t)
+	bin := buildAggoBinary(t)
 
 	// Start a mock server that always returns 404 for deterministic Network=6 on clone.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -141,7 +141,7 @@ func TestMainBinaryExitCodesPlainAndJSON(t *testing.T) {
 		if code != exitcode.Ok.Int() {
 			t.Fatalf("expected exit 0, got %d (out=%q err=%q)", code, out, errOut)
 		}
-		if !strings.Contains(out, "agit version") {
+		if !strings.Contains(out, "aggo version") {
 			t.Fatalf("expected version string, got %q", out)
 		}
 
@@ -153,7 +153,7 @@ func TestMainBinaryExitCodesPlainAndJSON(t *testing.T) {
 		if err := json.Unmarshal([]byte(out), &env); err != nil {
 			t.Fatalf("invalid JSON envelope: %v\n%s", err, out)
 		}
-		if env.Schema != ui.JSONSchemaName || !env.OK || env.ExitCode != 0 || env.Category != "ok" {
+		if env.Schema != ui.JSONSchemaName || env.Command != "aggo" || !env.OK || env.ExitCode != 0 || env.Category != "ok" {
 			t.Fatalf("unexpected Ok JSON envelope: %+v", env)
 		}
 	})
@@ -249,6 +249,9 @@ func TestMainBinaryExitCodesPlainAndJSON(t *testing.T) {
 			}
 			if env.Schema != ui.JSONSchemaName {
 				t.Errorf("expected schema %q, got %q", ui.JSONSchemaName, env.Schema)
+			}
+			if env.Command != "aggo" {
+				t.Errorf("expected command %q, got %q", "aggo", env.Command)
 			}
 			if env.OK {
 				t.Errorf("expected ok=false, got true")

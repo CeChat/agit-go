@@ -53,7 +53,7 @@ func newTestMCPServer(t *testing.T) *mcp.Server {
 		ErrOut: &bytes.Buffer{},
 		In:     strings.NewReader(""),
 	}
-	srv := mcp.NewServer("agit-go", Version)
+	srv := mcp.NewServer("aggo", Version)
 	RegisterAllMCPTools(srv, app)
 	return srv
 }
@@ -63,7 +63,7 @@ func TestMCPToolsError_RegisterGuard(t *testing.T) {
 	RegisterAllMCPTools(nil, nil)
 
 	// Nil app should fall back to NewApp() and register all 8 tools.
-	srv := mcp.NewServer("agit-go", Version)
+	srv := mcp.NewServer("aggo", Version)
 	RegisterAllMCPTools(srv, nil)
 	if got := len(srv.Tools()); got != 8 {
 		t.Fatalf("expected 8 registered MCP tools with nil app, got %d", got)

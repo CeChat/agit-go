@@ -1,6 +1,6 @@
-# Privacy, Secret Protection & Remote Control (`agit rc`)
+# Privacy, Secret Protection & Remote Control (`aggo rc`)
 
-This guide covers the two security-critical subsystems of `agit-go`:
+This guide covers the two security-critical subsystems of **aggo** (`github.com/CeChat/agit-go`):
 1. **Privacy & Secret Protection** (`internal/domain/secrets`, `internal/domain/redact`, `internal/domain/privacy`).
 2. **Remote Control Daemon (`agitd`)** (`internal/rc`, `internal/protocol`).
 
@@ -67,7 +67,7 @@ flowchart TD
 
 ## 2. WebCrypto-Compatible AES-256-GCM Privacy Envelope
 
-`agit share` (`internal/domain/privacy/envelope.go`) encrypts a (redacted) session JSON payload using authenticated encryption compatible with browser `window.crypto.subtle` (`AES-GCM`).
+`aggo share` (`internal/domain/privacy/envelope.go`) encrypts a (redacted) session JSON payload using authenticated encryption compatible with browser `window.crypto.subtle` (`AES-GCM`).
 
 ```mermaid
 flowchart LR
@@ -108,12 +108,12 @@ The local vault (`$AGIT_HOME/secret-vault.json`) reuses the exact same `Envelope
 
 ## 3. Remote Control Daemon (`agitd`) & `PermissionMode` Ladder
 
-`agit rc start` launches `agitd` (`internal/rc/daemon.go`), a local HTTP + WebSocket RPC daemon that manages supervised agent harnesses (`omp`, `pi`, `claude-code`, `codex`, `opencode`, `antigravity-cli`) and supports bidirectional WebSocket-to-TCP tunneling (`internal/rc/tunnel.go`).
+`aggo rc start` launches `agitd` (`internal/rc/daemon.go`), a local HTTP + WebSocket RPC daemon that manages supervised agent harnesses (`omp`, `pi`, `claude-code`, `codex`, `opencode`, `antigravity-cli`) and supports bidirectional WebSocket-to-TCP tunneling (`internal/rc/tunnel.go`).
 
 ```mermaid
 flowchart TB
     subgraph Clients["Local CLI & Remote Relay Clients"]
-        CLI["agit rc status / HTTP POST /rpc"]
+        CLI["aggo rc status / HTTP POST /rpc"]
         WSCLI["WebSocket Client / Relay (WS /ws)"]
         TCP["Local TCP Target (e.g. Dev Server / Relay)"]
     end

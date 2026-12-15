@@ -1,27 +1,26 @@
 name: Release
 
-# Pushing a `v*` or `agit-v*` tag cross-compiles static Go binaries for all 5
-# platforms and attaches them + SHA256SUMS to a GitHub Release, matching the
-# Einsia/agent-git artifact naming contract:
+# Pushing a `v*` or `aggo-v*` tag cross-compiles static Go binaries for all 5
+# platforms and attaches them + SHA256SUMS to a GitHub Release:
 #
-#   agit-go-<VERSION>-x86_64-unknown-linux-musl.tar.gz
-#   agit-go-<VERSION>-aarch64-unknown-linux-musl.tar.gz
-#   agit-go-<VERSION>-x86_64-apple-darwin.tar.gz
-#   agit-go-<VERSION>-aarch64-apple-darwin.tar.gz
-#   agit-go-<VERSION>-x86_64-pc-windows-msvc.tar.gz
+#   aggo-<VERSION>-x86_64-unknown-linux-musl.tar.gz
+#   aggo-<VERSION>-aarch64-unknown-linux-musl.tar.gz
+#   aggo-<VERSION>-x86_64-apple-darwin.tar.gz
+#   aggo-<VERSION>-aarch64-apple-darwin.tar.gz
+#   aggo-<VERSION>-x86_64-pc-windows-msvc.tar.gz
 #   SHA256SUMS
 #
-# The archive root holds `agit.exe` on Windows and `agit` elsewhere.
+# The archive root holds `aggo.exe` on Windows and `aggo` elsewhere.
 
 on:
   push:
     tags:
-      - 'agit-v*'
+      - 'aggo-v*'
       - 'v*'
   workflow_dispatch:
     inputs:
       tag:
-        description: 'An existing, reviewed release tag (e.g. v0.3.0 or agit-v0.3.0); leave empty for build_only'
+        description: 'An existing, reviewed release tag (e.g. v0.3.0 or aggo-v0.3.0); leave empty for build_only'
         required: false
         type: string
       build_only:
@@ -72,9 +71,9 @@ jobs:
           fi
 
           case "$RELEASE_TAG" in
-            agit-v*) VERSION="${RELEASE_TAG#agit-v}" ;;
+            aggo-v*) VERSION="${RELEASE_TAG#aggo-v}" ;;
             v*)      VERSION="${RELEASE_TAG#v}" ;;
-            *)       echo "::error::release tag must start with agit-v or v"; exit 1 ;;
+            *)       echo "::error::release tag must start with aggo-v or v"; exit 1 ;;
           esac
 
           test "$(git tag --points-at HEAD | grep -Fx "$RELEASE_TAG")" = "$RELEASE_TAG"
@@ -139,7 +138,7 @@ jobs:
           OUT="dist/${{ matrix.target }}"
           mkdir -p "$OUT"
           LDFLAGS="-s -w -X github.com/CeChat/agit-go/internal/commands.Version=${VERSION}"
-          go build -trimpath -ldflags="$LDFLAGS" -o "$OUT/agit${{ matrix.ext }}" ./cmd/agit
+          go build -trimpath -ldflags="$LDFLAGS" -o "$OUT/aggo${{ matrix.ext }}" ./cmd/aggo
           ls -lh "$OUT"
 
       - name: Verify artifact architecture and linkage
@@ -149,7 +148,7 @@ jobs:
           EXT: ${{ matrix.ext }}
         run: |
           set -euo pipefail
-          BIN="dist/$TARGET/agit$EXT"
+          BIN="dist/$TARGET/aggo$EXT"
           test -f "$BIN" || { echo "::error::$BIN does not exist"; exit 1; }
           DESC="$(file -b "$BIN")"
           echo "$DESC"
@@ -189,16 +188,16 @@ jobs:
           VERSION: ${{ needs.source.outputs.version }}
         run: |
           set -euo pipefail
-          BIN="$PWD/dist/$TARGET/agit"
+          BIN="$PWD/dist/$TARGET/aggo"
           case "$TARGET" in
             aarch64-*) PLAT=linux/arm64 ;;
             *)         PLAT=linux/amd64 ;;
           esac
           for img in alpine:3 debian:11 ubuntu:24.04; do
             echo "── $img ($PLAT)"
-            docker run --rm --platform "$PLAT" -v "$BIN:/agit:ro" "$img" /bin/sh -c "
-              /agit --version | grep -q '$VERSION' &&
-              /agit --json doctor > /tmp/doctor.json &&
+            docker run --rm --platform "$PLAT" -v "$BIN:/aggo:ro" "$img" /bin/sh -c "
+              /aggo --version | grep -q '$VERSION' &&
+              /aggo --json doctor > /tmp/doctor.json &&
               cat /tmp/doctor.json
             "
           done
@@ -212,8 +211,8 @@ jobs:
           EXT: ${{ matrix.ext }}
         run: |
           set -euo pipefail
-          ARCHIVE="agit-go-${VERSION}-${TARGET}.tar.gz"
-          tar -C "dist/${TARGET}" -czf "$ARCHIVE" "agit${EXT}"
+          ARCHIVE="aggo-${VERSION}-${TARGET}.tar.gz"
+          tar -C "dist/${TARGET}" -czf "$ARCHIVE" "aggo${EXT}"
           echo "ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
           ls -lh "$ARCHIVE"
 
@@ -245,7 +244,7 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          sha256sum agit-go-*.tar.gz > SHA256SUMS
+          sha256sum aggo-*.tar.gz > SHA256SUMS
           echo "── SHA256SUMS ──"
           cat SHA256SUMS
           test "$(wc -l < SHA256SUMS)" -eq 5
@@ -255,7 +254,7 @@ jobs:
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           files: |
-            dist/agit-go-*.tar.gz
+            dist/aggo-*.tar.gz
             dist/SHA256SUMS
           fail_on_unmatched_files: true
           generate_release_notes: true

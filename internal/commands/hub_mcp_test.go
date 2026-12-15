@@ -179,7 +179,7 @@ func TestRegisterAllMCPTools(t *testing.T) {
 		ErrOut: &bytes.Buffer{},
 		In:     strings.NewReader(""),
 	}
-	srv := mcp.NewServer("agit-go", Version)
+	srv := mcp.NewServer("aggo", Version)
 	RegisterAllMCPTools(srv, app)
 
 	// Verify tools/list returns all 8 expected tools

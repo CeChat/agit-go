@@ -59,7 +59,7 @@ func TestUpgradeOfflineAndCheck(t *testing.T) {
 	if hitCount.Load() != 0 {
 		t.Fatalf("expected offline upgrade not to hit network, got %d requests", hitCount.Load())
 	}
-	if !strings.Contains(out, Version) || !strings.Contains(out, "go install github.com/CeChat/agit-go/cmd/agit@latest") {
+	if !strings.Contains(out, "aggo version: "+Version) || !strings.Contains(out, "go install github.com/CeChat/agit-go/cmd/aggo@latest") {
 		t.Fatalf("unexpected offline upgrade output:\n%s", out)
 	}
 
@@ -88,15 +88,15 @@ func TestUpgradeOfflineAndCheck(t *testing.T) {
 
 	// 2. `agit upgrade --check` with newer version available + matching platform archive.
 	target := platformTarget(runtime.GOOS, runtime.GOARCH)
-	expectedAssetName := fmt.Sprintf("agit-go-9.9.9-%s.tar.gz", target)
-	expectedAssetURL := "https://github.com/CeChat/agit-go/releases/download/agit-v9.9.9/" + expectedAssetName
+	expectedAssetName := fmt.Sprintf("aggo-9.9.9-%s.tar.gz", target)
+	expectedAssetURL := "https://github.com/CeChat/agit-go/releases/download/aggo-v9.9.9/" + expectedAssetName
 	var seenUA string
 	newerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seenUA = r.Header.Get("User-Agent")
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"tag_name": "agit-v9.9.9",
-			"html_url": "https://github.com/CeChat/agit-go/releases/tag/agit-v9.9.9",
+			"tag_name": "aggo-v9.9.9",
+			"html_url": "https://github.com/CeChat/agit-go/releases/tag/aggo-v9.9.9",
 			"assets": []map[string]any{
 				{"name": "SHA256SUMS", "browser_download_url": "https://example.invalid/SHA256SUMS"},
 				{"name": expectedAssetName, "browser_download_url": expectedAssetURL},
@@ -110,8 +110,8 @@ func TestUpgradeOfflineAndCheck(t *testing.T) {
 	if err != nil {
 		t.Fatalf("upgrade --check (newer, json) failed: %v", err)
 	}
-	if seenUA != "agit-go/"+Version {
-		t.Fatalf("expected User-Agent %q, got %q", "agit-go/"+Version, seenUA)
+	if seenUA != "aggo/"+Version {
+		t.Fatalf("expected User-Agent %q, got %q", "aggo/"+Version, seenUA)
 	}
 	env.Data = struct {
 		CurrentVersion  string `json:"current_version"`
@@ -129,7 +129,7 @@ func TestUpgradeOfflineAndCheck(t *testing.T) {
 	if !env.Data.Check || env.Data.Status != "update_available" || env.Data.LatestVersion != "9.9.9" || !env.Data.UpdateAvailable {
 		t.Fatalf("unexpected newer upgrade JSON: %+v", env.Data)
 	}
-	if env.Data.ReleaseURL != "https://github.com/CeChat/agit-go/releases/tag/agit-v9.9.9" {
+	if env.Data.ReleaseURL != "https://github.com/CeChat/agit-go/releases/tag/aggo-v9.9.9" {
 		t.Fatalf("unexpected release_url: %q", env.Data.ReleaseURL)
 	}
 	if target != "" && env.Data.AssetURL != expectedAssetURL {
@@ -242,6 +242,9 @@ func TestUpgradeOfflineAndCheck(t *testing.T) {
 }
 
 func TestUpgradeVersionAndAssetHelpers(t *testing.T) {
+	if got := normalizeReleaseVersion("  aggo-v1.2.3 "); got != "1.2.3" {
+		t.Fatalf("normalizeReleaseVersion(aggo-v1.2.3) = %q", got)
+	}
 	if got := normalizeReleaseVersion("  agit-v1.2.3 "); got != "1.2.3" {
 		t.Fatalf("normalizeReleaseVersion(agit-v1.2.3) = %q", got)
 	}
@@ -293,9 +296,9 @@ func TestUpgradeVersionAndAssetHelpers(t *testing.T) {
 	}
 
 	assets := []githubReleaseAsset{
-		{Name: "agit-go-0.4.0-x86_64-unknown-linux-musl.tar.gz", BrowserDownloadURL: ""},
-		{Name: "agit-go-0.3.9-x86_64-unknown-linux-musl.tar.gz", BrowserDownloadURL: "https://example.invalid/fallback.tar.gz"},
-		{Name: "agit-go-0.4.0-aarch64-apple-darwin.tar.gz", BrowserDownloadURL: "https://example.invalid/darwin-arm64.tar.gz"},
+		{Name: "aggo-0.4.0-x86_64-unknown-linux-musl.tar.gz", BrowserDownloadURL: ""},
+		{Name: "aggo-0.3.9-x86_64-unknown-linux-musl.tar.gz", BrowserDownloadURL: "https://example.invalid/fallback.tar.gz"},
+		{Name: "aggo-0.4.0-aarch64-apple-darwin.tar.gz", BrowserDownloadURL: "https://example.invalid/darwin-arm64.tar.gz"},
 	}
 	if got := findMatchingAssetURL(assets, "0.4.0", "darwin", "arm64"); got != "https://example.invalid/darwin-arm64.tar.gz" {
 		t.Fatalf("expected exact darwin/arm64 asset, got %q", got)

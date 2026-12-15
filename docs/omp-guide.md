@@ -1,6 +1,6 @@
 # OMP (`oh-my-pi`) Integration Guide
 
-`omp` (`oh-my-pi`, alias `oh-my-pi`) is a **first-class runtime** in `agit-go` (`internal/adapter/omp/omp.go`). It supports full discovery, lossless parsing and restoration, cross-runtime IR rendering, automatic turn-end snapshotting via `agit-hook.mjs`, and live Remote Control (`agit rc`) supervision with steering.
+`omp` (`oh-my-pi`, alias `oh-my-pi`) is a **first-class runtime** in **aggo** (`github.com/CeChat/agit-go`, `internal/adapter/omp/omp.go`). It supports full discovery, lossless parsing and restoration, cross-runtime IR rendering, automatic turn-end snapshotting via `agit-hook.mjs`, and live Remote Control (`aggo rc`) supervision with steering.
 
 ---
 
@@ -72,14 +72,14 @@ flowchart TD
 - **Backward compatibility**: `omp.Adapter.Parse()` accepts both modern files (starting with the 256-byte `title` slot) and legacy files starting directly with `{"type":"session","version":3,...}`.
 - **UTF-8 safe 256-byte slot (`FormatTitleSlot`)**: Whitespace is collapsed to single spaces; if the marshaled JSON exceeds `255` bytes, `title` is truncated on UTF-8 rune boundaries, right-padded with ASCII spaces (`0x20`) to `255` bytes, and terminated with `\n` (exact total: `256` bytes).
 - **Active branch selection**: If a `{"type":"leaf","leafId":"..."}` record exists, `Parse()` walks upward from `leafId`; otherwise it walks upward from the last tree node (`lastTreeID`). Non-tree entries (such as `session_init` without an `id`) are preserved in original line order.
-- **Lossless same-runtime install**: `agit resume owner/repo@branch --as omp` writes `session/raw.jsonl` **verbatim** when the stored session originated from `omp`. When converting from another runtime (e.g. `claude-code` or `codex`), `omp.Adapter.Render()` synthesizes a valid 256-byte title slot, `version: 3` session header, and `n000001`..`nNNNNNN` linked nodes.
+- **Lossless same-runtime install**: `aggo resume owner/repo@branch --as omp` writes `session/raw.jsonl` **verbatim** when the stored session originated from `omp`. When converting from another runtime (e.g. `claude-code` or `codex`), `omp.Adapter.Render()` synthesizes a valid 256-byte title slot, `version: 3` session header, and `n000001`..`nNNNNNN` linked nodes.
 
 ---
 
-## 3. `agit setup --runtime omp` & Auto-Save Hook Lifecycle
+## 3. `aggo setup --runtime omp` & Auto-Save Hook Lifecycle
 
-Running `agit setup --runtime omp` installs two files into your active `<agent_dir>`:
-1. `<agent_dir>/skills/agit/SKILL.md` — teaches `omp` how to use `agit` commands.
+Running `aggo setup --runtime omp` installs two files into your active `<agent_dir>`:
+1. `<agent_dir>/skills/agit/SKILL.md` — teaches `omp` how to use `aggo` commands.
 2. `<agent_dir>/extensions/agit-hook.mjs` — registers `agent_end` and `turn_end` listeners that trigger background snapshots without blocking the agent.
 
 ```mermaid
@@ -87,7 +87,7 @@ sequenceDiagram
     participant User
     participant OMP as "OMP (oh-my-pi)"
     participant Hook as "extensions/agit-hook.mjs"
-    participant CLI as "agit hooks stop --runtime omp"
+    participant CLI as "aggo hooks stop --runtime omp"
     participant Store as "$AGIT_HOME/store & repos/"
 
     User->>OMP: Complete a prompt / turn
@@ -106,32 +106,32 @@ sequenceDiagram
 
 ```bash
 # 1. Install OMP skill and auto-save hook
-agit setup --runtime omp
+aggo setup --runtime omp
 
 # 2. Initialize a session repo and bind the current working directory
-agit init myuser/my-project --auto-save
+aggo init myuser/my-project --auto-save
 
 # 3. List discovered OMP sessions
-agit import --from omp
+aggo import --from omp
 
 # 4. Adopt a specific OMP session
-agit import <session-id> --from omp --onto myuser/my-project@main
+aggo import <session-id> --from omp --onto myuser/my-project@main
 
 # 5. Resume any saved session directly inside OMP
-agit resume myuser/my-project@main --as omp
+aggo resume myuser/my-project@main --as omp
 # Prints: omp --session '/home/.../.omp/agent/sessions/--...--/<ts>_<id>.jsonl'
 ```
 
 ---
 
-## 4. Live Remote Control (`agit rc`) Supervision for `omp`
+## 4. Live Remote Control (`aggo rc`) Supervision for `omp`
 
 `agitd` (`internal/rc/harness.go`) natively supervises `omp` in RPC mode with full support for resume, live mid-turn steering (`SupportsSteer: true`), model selection (`SupportsModels: true`), and all five `PermissionMode` levels.
 
 ```mermaid
 flowchart LR
     CLIENT["CLI / Remote Viewer (HTTP /rpc or WS /ws)"]
-    DAEMON["agit rc start (agitd HTTP/WS Server)"]
+    DAEMON["aggo rc start (agitd HTTP/WS Server)"]
     SUP["rc.Supervisor (Thread-Safe Session Manager + Permission Guard)"]
     OMP["omp --mode rpc (Env: AGIT_RC_SUPERVISED_HOOK=1, OMP_PERMISSION_MODE=<mode>)"]
 
@@ -156,6 +156,6 @@ Every supervised `omp` process launches with `omp --mode rpc`, `AGIT_RC_SUPERVIS
 Check live `omp` availability and daemon status anytime:
 
 ```bash
-agit rc status
-agit rc start --addr 127.0.0.1:8787
+aggo rc status
+aggo rc start --addr 127.0.0.1:8787
 ```

@@ -1,7 +1,7 @@
 .DEFAULT_GOAL := help
 
-BINARY   ?= agit
-PKG      ?= ./cmd/agit
+BINARY   ?= aggo
+PKG      ?= ./cmd/aggo
 VERSION  ?= 0.3.0-go
 GO       ?= go
 FUZZTIME ?= 5s
@@ -24,7 +24,7 @@ help: ## Show available make targets
 build: ## Build static local binary with version ldflags
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BINARY) $(PKG)
 
-install: ## Install agit into GOBIN / GOPATH/bin
+install: ## Install aggo into GOBIN / GOPATH/bin
 	CGO_ENABLED=0 $(GO) install -trimpath -ldflags "$(LDFLAGS)" $(PKG)
 
 test: ## Run unit and integration test suite

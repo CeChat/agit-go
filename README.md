@@ -1,13 +1,13 @@
-# agit-go
+# aggo
 
 [![CI](https://github.com/CeChat/agit-go/actions/workflows/ci.yml/badge.svg)](https://github.com/CeChat/agit-go/actions/workflows/ci.yml)
 [![Go Version](https://img.shields.io/badge/Go-1.24%2B-00ADD8?logo=go)](go.mod)
 [![White-box Coverage](https://img.shields.io/badge/coverage-90.9%25-brightgreen)](AGENTS.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**Lossless Git-backed version control, cryptographic provenance, secret scanning, encrypted sharing, cross-runtime resume, MCP server, and Remote Control (`agit rc`) for AI coding agent sessions — with first-class `omp` (`oh-my-pi`) support.**
+**Lossless Git-backed version control, cryptographic provenance, secret scanning, encrypted sharing, cross-runtime resume, MCP server, and Remote Control (`aggo rc`) for AI coding agent sessions — with first-class `omp` (`oh-my-pi`) support.**
 
-A clean-room Go rewrite of [Einsia/agent-git](https://github.com/Einsia/agent-git) (`agit`) designed for single-binary distribution across Linux, macOS, and Windows (`CGO_ENABLED=0`).
+**aggo** is the clean-room Go implementation of [Einsia/agent-git](https://github.com/Einsia/agent-git) (Agent-Git), hosted at `github.com/CeChat/agit-go` and designed for single-binary distribution across Linux, macOS, and Windows (`CGO_ENABLED=0`).
 
 ---
 
@@ -15,7 +15,7 @@ A clean-room Go rewrite of [Einsia/agent-git](https://github.com/Einsia/agent-gi
 
 ### One-Line Installer (Linux & macOS)
 
-Downloads the matching static release archive, verifies its checksum against `SHA256SUMS`, and installs `agit` onto your `PATH`:
+Downloads the matching static release archive, verifies its checksum against `SHA256SUMS`, and installs `aggo` onto your `PATH`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/CeChat/agit-go/main/scripts/install.sh | sh
@@ -24,7 +24,9 @@ curl -fsSL https://raw.githubusercontent.com/CeChat/agit-go/main/scripts/install
 ### Go Install
 
 ```bash
-go install github.com/CeChat/agit-go/cmd/agit@latest
+go install github.com/CeChat/agit-go/cmd/aggo@latest
+# Or pin a specific release:
+go install github.com/CeChat/agit-go/cmd/aggo@v0.3.0
 ```
 
 ### Build from Source (`Makefile`)
@@ -38,8 +40,8 @@ make build
 Verify your installation and check for newer releases anytime:
 
 ```bash
-agit doctor
-agit upgrade --check
+aggo doctor
+aggo upgrade --check
 ```
 
 ---
@@ -78,7 +80,7 @@ flowchart LR
     subgraph Surfaces["Collaboration & Automation"]
         HUB["AgentGit Hub (clone / push / pull / fetch)"]
         RC["RC Daemon agitd (HTTP + WS + Supervisor + Tunnel)"]
-        MCP["MCP Server (agit mcp · Stdio JSON-RPC 2.0)"]
+        MCP["MCP Server (aggo mcp · Stdio JSON-RPC 2.0)"]
     end
 
     OMP --> PARSE
@@ -99,7 +101,7 @@ flowchart LR
 
 Every runtime implements `adapter.Adapter` (`internal/adapter/types.go`) and registers in `internal/adapter/all/all.go`.
 
-| Runtime ID | Label | Aliases | Discover | Parse | Render | Launch / Resume | Setup (`SKILL.md`) | RC Supervision (`agit rc`) |
+| Runtime ID | Label | Aliases | Discover | Parse | Render | Launch / Resume | Setup (`SKILL.md`) | RC Supervision (`aggo rc`) |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | **`omp`** ★ | **OMP (`oh-my-pi`)** | `oh-my-pi` | Yes | Yes | Yes | Yes (`omp --session`) | **Yes (+ `agit-hook.mjs`)** | **Yes** (`--mode rpc`, steer) |
 | `pi` | Pi | — | Yes | Yes | Yes | Yes (`pi --session`) | Yes | Yes (`--mode rpc`, steer) |
@@ -127,8 +129,8 @@ Every runtime implements `adapter.Adapter` (`internal/adapter/types.go`) and reg
 ```bash
 make build
 
-# Check local $AGIT_HOME, Git binary, Ed25519 key, and 16 registered runtimes
-./agit doctor
+# Check local $AGIT_HOME (~/.agit), Git binary, Ed25519 key, and 16 registered runtimes
+./aggo doctor
 ```
 
 ### 2. Install `omp` Skill & Auto-Save Extension Hook
@@ -136,47 +138,47 @@ make build
 ```bash
 # Installs SKILL.md and extensions/agit-hook.mjs into your active OMP agent directory
 # (honors OMP_PROFILE > PI_CODING_AGENT_DIR > ~/.omp/agent)
-./agit setup --runtime omp
+./aggo setup --runtime omp
 ```
 
 ### 3. Initialize a Repo, Adopt an `omp` Session, and Snapshot Turns
 
 ```bash
 # Initialize a local session repo and bind the current working directory
-./agit init cechat/demo --auto-save
+./aggo init cechat/demo --auto-save
 
 # Discover native OMP sessions on disk
-./agit import --from omp
+./aggo import --from omp
 
 # Adopt a session by ID and record its initial signed commit
-./agit import <session-id> --from omp --onto cechat/demo@main -m "initial omp checkpoint"
+./aggo import <session-id> --from omp --onto cechat/demo@main -m "initial omp checkpoint"
 
 # Record subsequent turns anytime (or let agit-hook.mjs auto-save on turn_end/agent_end)
-./agit commit -m "finished refactoring parser"
+./aggo commit -m "finished refactoring parser"
 ```
 
 ### 4. Inspect, Fork, Scan, Redact, and Cross-Runtime Resume
 
 ```bash
 # Browse commit timeline, transcript, and turn-by-turn activity
-./agit log cechat/demo@main
-./agit show cechat/demo@main --tools
-./agit activity cechat/demo@main
+./aggo log cechat/demo@main
+./aggo show cechat/demo@main --tools
+./aggo activity cechat/demo@main
 
 # Fork an experimental branch and diff turn chains
-./agit fork cechat/demo@main experiment
-./agit diff cechat/demo@main experiment
+./aggo fork cechat/demo@main experiment
+./aggo diff cechat/demo@main experiment
 
 # Scan for leaked credentials (exit code 7 on --fail) and export redacted Markdown
-./agit scan cechat/demo@main --fail
-./agit export cechat/demo@main --format markdown --redact -o session.md
+./aggo scan cechat/demo@main --fail
+./aggo export cechat/demo@main --format markdown --redact -o session.md
 
 # Encrypt into a WebCrypto-compatible AES-256-GCM envelope for zero-knowledge sharing
-./agit share cechat/demo@main -o shared.enc.json
+./aggo share cechat/demo@main -o shared.enc.json
 
 # Cross-runtime resume: take an OMP session into Claude Code, or bring any session into OMP
-./agit resume cechat/demo@main --as claude-code
-./agit resume cechat/demo@main --as omp --prompt "Continue from the failing test"
+./aggo resume cechat/demo@main --as claude-code
+./aggo resume cechat/demo@main --as omp --prompt "Continue from the failing test"
 ```
 
 ---
@@ -187,16 +189,16 @@ Tagged releases (`v*` or `agit-v*`) run `.github/workflows/release.yml`, compili
 
 | Target Triple | `GOOS` / `GOARCH` | Archive Artifact | Binary Inside Archive |
 | :--- | :--- | :--- | :--- |
-| `x86_64-unknown-linux-musl` | `linux/amd64` | `agit-go-<VERSION>-x86_64-unknown-linux-musl.tar.gz` | `agit` |
-| `aarch64-unknown-linux-musl` | `linux/arm64` | `agit-go-<VERSION>-aarch64-unknown-linux-musl.tar.gz` | `agit` |
-| `x86_64-apple-darwin` | `darwin/amd64` | `agit-go-<VERSION>-x86_64-apple-darwin.tar.gz` | `agit` |
-| `aarch64-apple-darwin` | `darwin/arm64` | `agit-go-<VERSION>-aarch64-apple-darwin.tar.gz` | `agit` |
-| `x86_64-pc-windows-msvc` | `windows/amd64` | `agit-go-<VERSION>-x86_64-pc-windows-msvc.tar.gz` | `agit.exe` |
+| `x86_64-unknown-linux-musl` | `linux/amd64` | `aggo-<VERSION>-x86_64-unknown-linux-musl.tar.gz` | `aggo` |
+| `aarch64-unknown-linux-musl` | `linux/arm64` | `aggo-<VERSION>-aarch64-unknown-linux-musl.tar.gz` | `aggo` |
+| `x86_64-apple-darwin` | `darwin/amd64` | `aggo-<VERSION>-x86_64-apple-darwin.tar.gz` | `aggo` |
+| `aarch64-apple-darwin` | `darwin/arm64` | `aggo-<VERSION>-aarch64-apple-darwin.tar.gz` | `aggo` |
+| `x86_64-pc-windows-msvc` | `windows/amd64` | `aggo-<VERSION>-x86_64-pc-windows-msvc.tar.gz` | `aggo.exe` |
 | Checksums | All 5 archives | `SHA256SUMS` | — |
 
 Every CI and Release run validates:
 - **Architecture & static linkage**: `file` confirms target arch/binary format, and `objdump -T` asserts zero `GLIBC_` dynamic symbol dependencies on Linux builds.
-- **Multi-distro container smoke tests**: Both `linux/amd64` and `linux/arm64` (via QEMU) static binaries are executed inside `alpine:3`, `debian:11`, and `ubuntu:24.04` containers (`agit --version` and `agit --json doctor`).
+- **Multi-distro container smoke tests**: Both `linux/amd64` and `linux/arm64` (via QEMU) static binaries are executed inside `alpine:3`, `debian:11`, and `ubuntu:24.04` containers (`aggo --version` and `aggo --json doctor`).
 
 ---
 
@@ -205,10 +207,10 @@ Every CI and Release run validates:
 | Guide | What You'll Find |
 | :--- | :--- |
 | **[`docs/architecture.md`](docs/architecture.md)** | Layered package architecture, content-addressed Git storage (`session/meta.json`, Ed25519 signing, `events/`), SHA-256 turn hash chain, cross-runtime IR conversion pipeline, and CI/Release pipeline. |
-| **[`docs/omp-guide.md`](docs/omp-guide.md)** | Deep dive into `omp` (`oh-my-pi`): `OMP_PROFILE` resolution, 256-byte `title` slot + `id`/`parentId` tree reconstruction, `agit-hook.mjs` auto-save lifecycle, and `agit rc` supervision. |
-| **[`docs/commands.md`](docs/commands.md)** | Complete CLI command reference across all 7 command groups (including `agit upgrade --check`), global flags, semantic exit codes (`0`..`8`), and `--json` envelope examples. |
+| **[`docs/omp-guide.md`](docs/omp-guide.md)** | Deep dive into `omp` (`oh-my-pi`): `OMP_PROFILE` resolution, 256-byte `title` slot + `id`/`parentId` tree reconstruction, `agit-hook.mjs` auto-save lifecycle, and `aggo rc` supervision. |
+| **[`docs/commands.md`](docs/commands.md)** | Complete CLI command reference across all 7 command groups (including `aggo upgrade --check`), global flags, semantic exit codes (`0`..`8`), and `--json` envelope examples. |
 | **[`docs/privacy-and-rc.md`](docs/privacy-and-rc.md)** | Secret scanner + Shannon entropy + encrypted vault + redactor + fail-closed policy pipeline, WebCrypto AES-256-GCM envelope format, and `agitd` RC daemon + `PermissionMode` strictness ladder. |
-| **[`AGENTS.md`](AGENTS.md)** | Authoritative handbook for AI coding agents working on or with `agit-go` (P0 security invariants, `Makefile` targets, MCP tools, CI/Release matrix, extension checklists). |
+| **[`AGENTS.md`](AGENTS.md)** | Authoritative handbook for AI coding agents working on or with `aggo` (`github.com/CeChat/agit-go`) — P0 security invariants, `Makefile` targets, MCP tools, CI/Release matrix, extension checklists. |
 | **[`agent.md`](agent.md)** | Concise quick-start entry point for AI agents pointing into `AGENTS.md`. |
 
 ---

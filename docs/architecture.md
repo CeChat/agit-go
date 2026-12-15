@@ -1,17 +1,17 @@
-# Architecture Guide
+# aggo Architecture Guide
 
-This document details the internal architecture of `github.com/CeChat/agit-go`: its strict layered package design, content-addressed Git storage layout, deterministic SHA-256 turn hash chain, cross-runtime Intermediate Representation (IR) pipeline, and CI/Release build and verification pipeline.
+This document details the internal architecture of **aggo** (`github.com/CeChat/agit-go`), the Go implementation of Agent-Git: its strict layered package design, content-addressed Git storage layout, deterministic SHA-256 turn hash chain, cross-runtime Intermediate Representation (IR) pipeline, and CI/Release build and verification pipeline.
 
 ---
 
 ## 1. Layered Package Architecture
 
-`agit-go` enforces a strict top-down dependency graph so domain logic remains pure, deterministic, and testable without terminal side effects.
+`aggo` enforces a strict top-down dependency graph so domain logic remains pure, deterministic, and testable without terminal side effects.
 
 ```mermaid
 flowchart TB
     subgraph Entry["Entry Layer"]
-        MAIN["cmd/agit/main.go"]
+        MAIN["cmd/aggo/main.go"]
     end
 
     subgraph CLI["CLI & Presentation Layer"]
@@ -117,7 +117,7 @@ flowchart TD
 
 ### Cryptographic Provenance & Fail-Closed Read Verification (`internal/domain/meta`, `internal/domain/storage`)
 
-1. On first commit (or `agit doctor`), `meta.LoadOrGenerateKey()` creates a per-machine Ed25519 key pair and saves the hex-encoded 32-byte seed to `$AGIT_HOME/keys/signing.key` with `0600` permissions.
+1. On first commit (or `aggo doctor`), `meta.LoadOrGenerateKey()` creates a per-machine Ed25519 key pair and saves the hex-encoded 32-byte seed to `$AGIT_HOME/keys/signing.key` with `0600` permissions.
 2. `meta.Sign()` sets `PublicKey` (standard base64 of the 32-byte Ed25519 public key), clears `Signature`, marshals `SessionMeta` to deterministic JSON, signs the bytes, and writes `Signature` (standard base64 of the 64-byte signature).
 3. On read (`storage.ReadSession`), every hash in `manifest.EventHashes` is validated as an exact **64-character lowercase hex** digest (blocking path traversal), every event file in `session/events/<hash>.json` is re-hashed via `transcript.HashEvent(ev)` against its expected filename hash, and `session/raw.jsonl` is verified against `manifest.RawSHA256` — detecting any silent corruption or tampering.
 
@@ -183,7 +183,7 @@ flowchart TD
 
     SRC --> PARSE --> IR --> STORE
 
-    RESUME["agit resume owner/repo@branch --as <target>"]
+    RESUME["aggo resume owner/repo@branch --as <target>"]
     STORE --> RESUME
     RESUME --> CHECK{"sourceRuntime == targetRuntime AND len(raw) > 0?"}
 
@@ -216,7 +216,7 @@ flowchart TD
 
 ## 5. CI & Release Pipeline
 
-`.github/workflows/ci.yml` and `.github/workflows/release.yml` enforce race-free tests, CLI/MCP contract smoke tests, zero-`GLIBC_` static cross-compilation across 5 targets, multi-distro Linux container verification, and checksummed GitHub Releases consumed by `scripts/install.sh` and `agit upgrade --check`.
+`.github/workflows/ci.yml` and `.github/workflows/release.yml` enforce race-free tests, CLI/MCP contract smoke tests, zero-`GLIBC_` static cross-compilation across 5 targets, multi-distro Linux container verification, and checksummed GitHub Releases consumed by `scripts/install.sh` and `aggo upgrade --check`.
 
 ```mermaid
 flowchart LR
@@ -235,11 +235,11 @@ flowchart LR
         SRC_REL["Resolve Immutable Commit, Version & Prerelease Flag"]
         MAT_REL["Build 5 Static Targets (-X internal/commands.Version)"]
         VERIFY_REL["Arch / Zero-GLIBC + 3-Distro Container Smoke"]
-        PKG["Package agit-go-<VERSION>-<target>.tar.gz + SHA256SUMS (5 entries)"]
+        PKG["Package aggo-<VERSION>-<target>.tar.gz + SHA256SUMS (5 entries)"]
         PUB["GitHub Release + PATCH prerelease & make_latest"]
         TRIG_REL --> SRC_REL --> MAT_REL --> VERIFY_REL --> PKG --> PUB
     end
 
     PUB --> INST["scripts/install.sh (SHA256SUMS verified)"]
-    PUB --> UPG["agit upgrade --check (GitHub Releases API)"]
+    PUB --> UPG["aggo upgrade --check (GitHub Releases API)"]
 ```

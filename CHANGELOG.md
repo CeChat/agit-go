@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to `agit-go` will be documented in this file.
+All notable changes to **aggo** (`github.com/CeChat/agit-go`) will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
@@ -8,25 +8,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.3.0] - 2026-12-15
 
 ### Added
-- **Complete Go rewrite of `Einsia/agent-git`**: Clean-room, dependency-minimal Go implementation compiled as a single static binary (`CGO_ENABLED=0`) for Linux, macOS, and Windows.
+- **Complete Go implementation (`aggo`) of `Einsia/agent-git`**: Clean-room, dependency-minimal Go implementation hosted at `github.com/CeChat/agit-go`, compiled as a single static binary (`aggo` / `aggo.exe`, `CGO_ENABLED=0`) for Linux, macOS, and Windows.
 - **First-class `omp` (`oh-my-pi`) support**:
   - 256-byte CJK-safe title slot encoding and preservation.
   - Full session tree branching, compaction, and interjection handling.
   - Profile-aware agent directory resolution (`OMP_PROFILE` > `PI_CODING_AGENT_DIR` > `~/.omp/agent`).
-  - `agit setup --runtime omp` installing `SKILL.md` and the `extensions/agit-hook.mjs` auto-save hook.
+  - `aggo setup --runtime omp` installing `SKILL.md` and the `extensions/agit-hook.mjs` auto-save hook.
 - **16 runtime adapters**: Unified session IR (`adapter.Adapter`) supporting `omp`, `pi`, `claude-code`, `codex`, `opencode`, `gemini-cli`, `antigravity-cli`, `antigravity-ide`, `cursor`, `claude-desktop`, `hermes`, `openclaw`, `workbuddy`, `doubao-work`, `trae`, and `trae-cn`.
 - **Full CLI and 8-tool MCP stdio server**:
-  - Complete Git-backed session lifecycle commands (`init`, `import`, `save`, `status`, `log`, `show`, `diff`, `search`, `resume`, `scan`, `doctor`, `setup`, `upgrade`, `rc`, `mcp`).
-  - JSON-RPC 2.0 stdio MCP server (`agit mcp`) exposing all 8 tools: `agit_status`, `agit_discover`, `agit_log`, `agit_show`, `agit_search`, `agit_context`, `agit_diff`, and `agit_scan`.
+  - Complete Git-backed session lifecycle commands (`aggo init`, `import`, `commit`, `status`, `log`, `show`, `diff`, `search`, `resume`, `scan`, `doctor`, `setup`, `upgrade`, `rc`, `mcp`).
+  - JSON-RPC 2.0 stdio MCP server (`aggo mcp`) exposing all 8 protocol-compatible tools: `agit_status`, `agit_discover`, `agit_log`, `agit_show`, `agit_search`, `agit_context`, `agit_diff`, and `agit_scan`.
 - **AES-256-GCM encrypted secret vault & deterministic redaction**:
   - Secret scanner (pattern rules + Shannon entropy) paired with deterministic redaction of secrets, local paths, emails, and IPs.
   - WebCrypto-compatible AES-256-GCM encrypted vault and envelope sharing, alongside Ed25519-signed commit provenance.
-- **Remote Control (`agit rc`) supervisor daemon (`agitd`)**:
+- **Remote Control (`aggo rc`) supervisor daemon (`agitd`)**:
   - HTTP + WebSocket daemon with supervised RPC orchestration (`omp`, `pi`, `claude-code`, `codex`, `opencode`, `antigravity-cli`), live steering, capability reporting, and tunnel support.
 - **CI, Release & Developer Experience**:
-  - 5-target static GitHub Actions CI and Release workflows (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `x86_64-apple-darwin`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`) publishing `tar.gz` archives and `SHA256SUMS`.
+  - 5-target static GitHub Actions CI and Release workflows (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `x86_64-apple-darwin`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`) publishing `aggo-<VERSION>-<target>.tar.gz` archives (containing `aggo` / `aggo.exe`) and `SHA256SUMS`.
   - Multi-distro container smoke tests (`alpine:3`, `debian:11`, `ubuntu:24.04`, including QEMU `linux/arm64`) verifying zero-GLIBC static execution.
-  - POSIX shell installer (`scripts/install.sh`) with SHA-256 verification and `Makefile` developer workflow.
+  - POSIX shell installer (`scripts/install.sh`) with SHA-256 verification, Go install (`go install github.com/CeChat/agit-go/cmd/aggo@v0.3.0`), and `Makefile` developer workflow.
 
 ### Security & Testing
 - Achieved **90.9% white-box test coverage** across packages with race-detector CI verification.

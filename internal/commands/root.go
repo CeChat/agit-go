@@ -1,4 +1,4 @@
-// Package commands implements the Cobra CLI subcommands for agit.
+// Package commands implements the Cobra CLI subcommands for aggo.
 package commands
 
 import (
@@ -21,7 +21,7 @@ import (
 	"github.com/CeChat/agit-go/internal/ui"
 )
 
-// Version is the build version of agit-go.
+// Version is the build version of aggo.
 var Version = "0.3.0-go"
 
 // GlobalFlags holds CLI-wide output and interaction flags.
@@ -126,7 +126,7 @@ func (a *App) ResolveTarget(target string) (refs.Ref, error) {
 			return r, nil
 		}
 	}
-	return refs.Ref{}, exitcode.Wrap(exitcode.Precondition, errors.New("no target repository specified and current directory is not bound; pass owner/repo@branch or run `agit init`"))
+	return refs.Ref{}, exitcode.Wrap(exitcode.Precondition, errors.New("no target repository specified and current directory is not bound; pass owner/repo@branch or run `aggo init`"))
 }
 
 // DefaultAuthor resolves the commit author from saved credentials or environment.
@@ -143,12 +143,12 @@ func (a *App) DefaultAuthor() string {
 	return "local"
 }
 
-// NewRootCmd constructs the complete agit Cobra command tree.
+// NewRootCmd constructs the complete aggo Cobra command tree.
 func NewRootCmd(app *App) *cobra.Command {
 	root := &cobra.Command{
-		Use:           "agit",
+		Use:           "aggo",
 		Short:         "Lossless version control for every AI agent session (Go rewrite with OMP support)",
-		Long:          "agit puts Git-backed snapshots, branches, diffs, secret scanning, and cross-runtime resume on top of AI coding agent sessions (including omp / oh-my-pi, Claude Code, Codex, OpenCode, Pi, Gemini CLI, and Antigravity CLI).",
+		Long:          "aggo puts Git-backed snapshots, branches, diffs, secret scanning, and cross-runtime resume on top of AI coding agent sessions (including omp / oh-my-pi, Claude Code, Codex, OpenCode, Pi, Gemini CLI, and Antigravity CLI).",
 		Version:       Version,
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -208,16 +208,16 @@ func runInteractiveHome(ctx context.Context, app *App) error {
 		return err
 	}
 	if app.Flags.JSON {
-		return app.EmitResult("agit", map[string]any{
+		return app.EmitResult("aggo", map[string]any{
 			"links":    links,
 			"runtimes": runtimeIDs(),
 		}, nil)
 	}
 	if len(links) == 0 {
 		fmt.Fprintln(app.Out, "No adopted sessions yet.")
-		fmt.Fprintln(app.Out, "  agit import --from omp <session-id>   adopt an OMP session")
-		fmt.Fprintln(app.Out, "  agit setup --runtime omp              install OMP skill & hook")
-		fmt.Fprintln(app.Out, "  agit --help                           see all commands")
+		fmt.Fprintln(app.Out, "  aggo import --from omp <session-id>   adopt an OMP session")
+		fmt.Fprintln(app.Out, "  aggo setup --runtime omp              install OMP skill & hook")
+		fmt.Fprintln(app.Out, "  aggo --help                           see all commands")
 		return nil
 	}
 	var refsList []adapter.SessionRef
@@ -273,7 +273,7 @@ func Execute() int {
 		code = catErr.Code
 	}
 	if app.Flags.JSON {
-		_ = ui.EmitJSON(app.Out, "agit", code, nil, err.Error())
+		_ = ui.EmitJSON(app.Out, "aggo", code, nil, err.Error())
 	} else {
 		fmt.Fprintf(app.ErrOut, "error: %v\n", err)
 	}

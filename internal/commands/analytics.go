@@ -673,7 +673,7 @@ func fetchLatestRelease(ctx context.Context, apiURL string) (*githubLatestReleas
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "agit-go/"+Version)
+	req.Header.Set("User-Agent", "aggo/"+Version)
 
 	client := &http.Client{Timeout: upgradeCheckTimeout}
 	resp, err := client.Do(req)
@@ -695,6 +695,7 @@ func fetchLatestRelease(ctx context.Context, apiURL string) (*githubLatestReleas
 
 func normalizeReleaseVersion(v string) string {
 	v = strings.TrimSpace(v)
+	v = strings.TrimPrefix(v, "aggo-v")
 	v = strings.TrimPrefix(v, "agit-v")
 	v = strings.TrimPrefix(v, "v")
 	return strings.TrimSpace(v)
@@ -766,7 +767,7 @@ func findMatchingAssetURL(assets []githubReleaseAsset, latestVersion, goos, goar
 	}
 	expected := ""
 	if latestVersion != "" {
-		expected = fmt.Sprintf("agit-go-%s-%s.tar.gz", latestVersion, target)
+		expected = fmt.Sprintf("aggo-%s-%s.tar.gz", latestVersion, target)
 	}
 	suffix := "-" + target + ".tar.gz"
 	fallback := ""
@@ -777,7 +778,7 @@ func findMatchingAssetURL(assets []githubReleaseAsset, latestVersion, goos, goar
 		if expected != "" && a.Name == expected {
 			return a.BrowserDownloadURL
 		}
-		if fallback == "" && strings.HasPrefix(a.Name, "agit-") && strings.HasSuffix(a.Name, suffix) {
+		if fallback == "" && (strings.HasPrefix(a.Name, "aggo-") || strings.HasPrefix(a.Name, "agit-")) && strings.HasSuffix(a.Name, suffix) {
 			fallback = a.BrowserDownloadURL
 		}
 	}
@@ -788,9 +789,9 @@ func addUpgradeCommand(root *cobra.Command, app *App) {
 	var upgradeCheck bool
 	upgradeCmd := &cobra.Command{
 		Use:   "upgrade",
-		Short: "Show current agit-go version and upgrade instructions",
+		Short: "Show current aggo version and upgrade instructions",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			installCmd := fmt.Sprintf("go install %s/cmd/agit@latest", agitGoModulePath)
+			installCmd := fmt.Sprintf("go install %s/cmd/aggo@latest", agitGoModulePath)
 			repoURL := "https://" + agitGoModulePath
 
 			payload := map[string]any{
@@ -845,7 +846,7 @@ func addUpgradeCommand(root *cobra.Command, app *App) {
 			}
 
 			return app.EmitResult("upgrade", payload, func() error {
-				fmt.Fprintf(app.Out, "agit-go version: %s\n", Version)
+				fmt.Fprintf(app.Out, "aggo version: %s\n", Version)
 				if upgradeCheck {
 					fmt.Fprintf(app.Out, "Source repository: %s\n", repoURL)
 					if checkErr != nil {
@@ -871,6 +872,6 @@ func addUpgradeCommand(root *cobra.Command, app *App) {
 			})
 		},
 	}
-	upgradeCmd.Flags().BoolVar(&upgradeCheck, "check", false, "check GitHub Releases for a newer agit-go version")
+	upgradeCmd.Flags().BoolVar(&upgradeCheck, "check", false, "check GitHub Releases for a newer aggo version")
 	root.AddCommand(upgradeCmd)
 }

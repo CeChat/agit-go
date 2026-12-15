@@ -38,9 +38,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/bin"
-          CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/bin/agit" ./cmd/agit
+          CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/bin/aggo" ./cmd/aggo
 
-          "$RUNNER_TEMP/bin/agit" --version
+          "$RUNNER_TEMP/bin/aggo" --version
 
           WORK="$RUNNER_TEMP/smoke-repo"
           mkdir -p "$WORK"
@@ -48,18 +48,18 @@ jobs:
           git -C "$WORK" config user.name "CI Smoke"
           git -C "$WORK" config user.email "ci@example.com"
 
-          (cd "$WORK" && "$RUNNER_TEMP/bin/agit" --json doctor)
-          (cd "$WORK" && "$RUNNER_TEMP/bin/agit" --json init ci/smoke)
-          (cd "$WORK" && "$RUNNER_TEMP/bin/agit" --json status)
-          (cd "$WORK" && "$RUNNER_TEMP/bin/agit" --json upgrade)
-          (cd "$WORK" && "$RUNNER_TEMP/bin/agit" --json rc capabilities)
+          (cd "$WORK" && "$RUNNER_TEMP/bin/aggo" --json doctor)
+          (cd "$WORK" && "$RUNNER_TEMP/bin/aggo" --json init ci/smoke)
+          (cd "$WORK" && "$RUNNER_TEMP/bin/aggo" --json status)
+          (cd "$WORK" && "$RUNNER_TEMP/bin/aggo" --json upgrade)
+          (cd "$WORK" && "$RUNNER_TEMP/bin/aggo" --json rc capabilities)
 
           # Verify MCP stdio server responds to initialize and tools/list with all 8 tools
           MCP_OUT="$(
             printf '%s\n%s\n' \
               '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci","version":"1.0"}}}' \
               '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
-            | (cd "$WORK" && "$RUNNER_TEMP/bin/agit" mcp)
+            | (cd "$WORK" && "$RUNNER_TEMP/bin/aggo" mcp)
           )"
           echo "$MCP_OUT" | grep -q '"agit_status"'
           echo "$MCP_OUT" | grep -q '"agit_discover"'
@@ -114,7 +114,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "dist/${{ matrix.target }}"
-          go build -trimpath -ldflags="-s -w" -o "dist/${{ matrix.target }}/agit${{ matrix.ext }}" ./cmd/agit
+          go build -trimpath -ldflags="-s -w" -o "dist/${{ matrix.target }}/aggo${{ matrix.ext }}" ./cmd/aggo
           ls -lh "dist/${{ matrix.target }}"
 
       # Ported from Einsia/agent-git: verify the artifact actually exists, matches the
@@ -126,7 +126,7 @@ jobs:
           EXT: ${{ matrix.ext }}
         run: |
           set -euo pipefail
-          BIN="dist/$TARGET/agit$EXT"
+          BIN="dist/$TARGET/aggo$EXT"
           test -f "$BIN" || { echo "::error::$BIN does not exist"; exit 1; }
           DESC="$(file -b "$BIN")"
           echo "$DESC"
@@ -166,16 +166,16 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          BIN="$PWD/dist/$TARGET/agit"
+          BIN="$PWD/dist/$TARGET/aggo"
           case "$TARGET" in
             aarch64-*) PLAT=linux/arm64 ;;
             *)         PLAT=linux/amd64 ;;
           esac
           for img in alpine:3 debian:11 ubuntu:24.04; do
             echo "── $img ($PLAT)"
-            docker run --rm --platform "$PLAT" -v "$BIN:/agit:ro" "$img" /bin/sh -c '
-              /agit --version &&
-              /agit --json doctor > /tmp/doctor.json &&
+            docker run --rm --platform "$PLAT" -v "$BIN:/aggo:ro" "$img" /bin/sh -c '
+              /aggo --version &&
+              /aggo --json doctor > /tmp/doctor.json &&
               cat /tmp/doctor.json &&
               grep -q "\"ok\"" /tmp/doctor.json
             '
