@@ -706,3 +706,120 @@ func TestPollDeviceLogin_AccessExpiresAt(t *testing.T) {
 		t.Fatalf("unexpected credential fields: %+v", cred)
 	}
 }
+
+func TestClient_AutoRefreshOn401AndPersist(t *testing.T) {
+	t.Setenv("AGIT_HOME", t.TempDir())
+	t.Setenv("AGIT_TOKEN", "")
+
+	refreshCalls := 0
+	meCalls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/auth/me":
+			meCalls++
+			if r.Header.Get("Authorization") == "Bearer expired-at" {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":"authentication required"}`))
+				return
+			}
+			if r.Header.Get("Authorization") != "Bearer fresh-at" {
+				t.Fatalf("unexpected auth header: %q", r.Header.Get("Authorization"))
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"username": "cechat", "email": "cechat@donz.si"})
+		case "/api/auth/refresh":
+			refreshCalls++
+			if r.Header.Get("Authorization") != "" {
+				t.Fatalf("refresh request must not send Authorization header")
+			}
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["refresh_token"] != "rt-1" {
+				t.Fatalf("unexpected refresh_token: %q", body["refresh_token"])
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":       "fresh-at",
+				"refresh_token":      "rt-2",
+				"access_expires_at":  time.Now().UTC().Add(time.Hour).Format(time.RFC3339),
+				"refresh_expires_at": time.Now().UTC().Add(30 * 24 * time.Hour).Format(time.RFC3339),
+			})
+		default:
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	initial := &infra.Credential{
+		Hub:          srv.URL,
+		AccessToken:  "expired-at",
+		RefreshToken: "rt-1",
+		Username:     "cechat",
+	}
+	if err := infra.SaveCredential(initial); err != nil {
+		t.Fatalf("SaveCredential: %v", err)
+	}
+	c, err := NewClient(srv.URL)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	u, err := c.WhoAmI(context.Background())
+	if err != nil {
+		t.Fatalf("WhoAmI after auto-refresh failed: %v", err)
+	}
+	if u.Username != "cechat" || refreshCalls != 1 || meCalls != 2 {
+		t.Fatalf("unexpected counts/user: user=%+v refreshCalls=%d meCalls=%d", u, refreshCalls, meCalls)
+	}
+	persisted, err := infra.GetCredential(srv.URL)
+	if err != nil || persisted == nil {
+		t.Fatalf("GetCredential: %v", err)
+	}
+	if persisted.AccessToken != "fresh-at" || persisted.RefreshToken != "rt-2" || persisted.RefreshExpiresAt == nil {
+		t.Fatalf("rotated credential not persisted: %+v", persisted)
+	}
+}
+
+func TestClient_ProactiveRefreshBeforeExpiry(t *testing.T) {
+	t.Setenv("AGIT_HOME", t.TempDir())
+	t.Setenv("AGIT_TOKEN", "")
+
+	refreshCalls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/auth/refresh":
+			refreshCalls++
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":      "proactive-at",
+				"refresh_token":     "rt-next",
+				"access_expires_at": time.Now().UTC().Add(time.Hour).Format(time.RFC3339),
+			})
+		case "/api/auth/me":
+			if r.Header.Get("Authorization") != "Bearer proactive-at" {
+				t.Fatalf("expected proactively refreshed token, got %q", r.Header.Get("Authorization"))
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"username": "cechat"})
+		default:
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	nearExp := time.Now().UTC().Add(15 * time.Second)
+	if err := infra.SaveCredential(&infra.Credential{
+		Hub:          srv.URL,
+		AccessToken:  "almost-expired",
+		RefreshToken: "rt-old",
+		ExpiresAt:    &nearExp,
+		Username:     "cechat",
+	}); err != nil {
+		t.Fatalf("SaveCredential: %v", err)
+	}
+	c, err := NewClient(srv.URL)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	if _, err := c.WhoAmI(context.Background()); err != nil {
+		t.Fatalf("WhoAmI: %v", err)
+	}
+	if refreshCalls != 1 {
+		t.Fatalf("expected 1 proactive refresh, got %d", refreshCalls)
+	}
+}

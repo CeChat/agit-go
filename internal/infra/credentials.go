@@ -16,9 +16,10 @@ type Credential struct {
 	AccessToken  string     `json:"access_token"`
 	RefreshToken string     `json:"refresh_token,omitempty"`
 	Username     string     `json:"username,omitempty"`
-	Email        string     `json:"email,omitempty"`
-	ExpiresAt    *time.Time `json:"expires_at,omitempty"`
-	UpdatedAt    time.Time  `json:"updated_at"`
+	Email            string     `json:"email,omitempty"`
+	ExpiresAt        *time.Time `json:"expires_at,omitempty"`
+	RefreshExpiresAt *time.Time `json:"refresh_expires_at,omitempty"`
+	UpdatedAt        time.Time  `json:"updated_at"`
 }
 
 // IsExpired reports whether the access token is past its expiration timestamp.
@@ -27,6 +28,15 @@ func (c *Credential) IsExpired(now time.Time) bool {
 		return false
 	}
 	return now.After(*c.ExpiresAt)
+}
+
+// NeedsRefresh reports whether the credential has a refresh token and its access
+// token is expired or within leeway of expiring.
+func (c *Credential) NeedsRefresh(now time.Time, leeway time.Duration) bool {
+	if c == nil || strings.TrimSpace(c.RefreshToken) == "" || c.ExpiresAt == nil {
+		return false
+	}
+	return now.Add(leeway).After(*c.ExpiresAt)
 }
 
 // CredentialStore maps canonical hub URLs to stored credentials.

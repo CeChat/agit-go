@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/CeChat/agit-go/internal/infra"
@@ -26,6 +27,7 @@ type Client struct {
 	httpClient *http.Client
 	baseURL    string
 	cred       *infra.Credential
+	refreshMu  sync.Mutex
 }
 
 // NewClient creates a Hub client for hubURL. If hubURL is empty, infra.HubURL() is used.
@@ -109,7 +111,123 @@ func (c *Client) endpoint(path string) string {
 	return c.baseURL + "/" + path
 }
 
+const refreshLeeway = 60 * time.Second
+
+// EnsureFreshToken proactively refreshes the access token when it is expired or
+// within refreshLeeway of expiring and a refresh token is present.
+func (c *Client) EnsureFreshToken(ctx context.Context) error {
+	if c.cred == nil || !c.cred.NeedsRefresh(time.Now().UTC(), refreshLeeway) {
+		return nil
+	}
+	_, err := c.RefreshAccessToken(ctx)
+	return err
+}
+
+// RefreshAccessToken exchanges the stored refresh token at POST /api/auth/refresh
+// for a fresh access/refresh token pair and persists it to credentials.json.
+func (c *Client) RefreshAccessToken(ctx context.Context) (*infra.Credential, error) {
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+
+	if c.cred == nil || strings.TrimSpace(c.cred.RefreshToken) == "" {
+		return nil, errors.New("no refresh token available")
+	}
+	oldAccess := strings.TrimSpace(c.cred.AccessToken)
+	oldRefresh := strings.TrimSpace(c.cred.RefreshToken)
+
+	// If another process already rotated the single-use refresh token on disk,
+	// adopt the persisted credential instead of replaying the spent token.
+	if diskCred, err := infra.GetCredential(c.baseURL); err == nil && diskCred != nil {
+		diskAccess := strings.TrimSpace(diskCred.AccessToken)
+		diskRefresh := strings.TrimSpace(diskCred.RefreshToken)
+		if diskAccess != "" && (diskAccess != oldAccess || (diskRefresh != "" && diskRefresh != oldRefresh)) && !diskCred.NeedsRefresh(time.Now().UTC(), refreshLeeway) {
+			cp := *diskCred
+			c.cred = &cp
+			return c.Credential(), nil
+		}
+	}
+
+	status, raw, err := c.doJSONOnce(ctx, http.MethodPost, "/api/auth/refresh", map[string]string{
+		"refresh_token": oldRefresh,
+	}, nil, false)
+	if err != nil {
+		return nil, err
+	}
+	if status < 200 || status >= 300 {
+		return nil, c.parseAPIError(status, raw)
+	}
+
+	var payload struct {
+		AccessToken      string     `json:"access_token"`
+		RefreshToken     string     `json:"refresh_token"`
+		Username         string     `json:"username"`
+		Email            string     `json:"email"`
+		ExpiresIn        int64      `json:"expires_in"`
+		ExpiresAt        *time.Time `json:"expires_at"`
+		AccessExpiresAt  *time.Time `json:"access_expires_at"`
+		RefreshExpiresAt *time.Time `json:"refresh_expires_at"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil, fmt.Errorf("decode refresh response: %w", err)
+	}
+	if strings.TrimSpace(payload.AccessToken) == "" {
+		return nil, errors.New("hub refresh response missing access_token")
+	}
+	now := time.Now().UTC()
+	exp := payload.AccessExpiresAt
+	if exp == nil {
+		exp = payload.ExpiresAt
+	}
+	if exp == nil && payload.ExpiresIn > 0 {
+		t := now.Add(time.Duration(payload.ExpiresIn) * time.Second)
+		exp = &t
+	}
+	nextRefresh := strings.TrimSpace(payload.RefreshToken)
+	if nextRefresh == "" {
+		nextRefresh = oldRefresh
+	}
+	refreshExp := payload.RefreshExpiresAt
+	if refreshExp == nil {
+		refreshExp = c.cred.RefreshExpiresAt
+	}
+	username := strings.TrimSpace(payload.Username)
+	if username == "" {
+		username = c.cred.Username
+	}
+	email := strings.TrimSpace(payload.Email)
+	if email == "" {
+		email = c.cred.Email
+	}
+	fresh := &infra.Credential{
+		Hub:              infra.CanonicalHub(c.baseURL),
+		AccessToken:      strings.TrimSpace(payload.AccessToken),
+		RefreshToken:     nextRefresh,
+		Username:         username,
+		Email:            email,
+		ExpiresAt:        exp,
+		RefreshExpiresAt: refreshExp,
+		UpdatedAt:        now,
+	}
+	c.cred = fresh
+	// Persist rotated token pair to disk so future invocations inherit it.
+	_ = infra.SaveCredential(fresh)
+	return c.Credential(), nil
+}
+
 func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, respOut any, useAuth bool) (int, []byte, error) {
+	if useAuth && c.cred != nil && c.cred.NeedsRefresh(time.Now().UTC(), refreshLeeway) {
+		_, _ = c.RefreshAccessToken(ctx)
+	}
+	status, raw, err := c.doJSONOnce(ctx, method, path, reqBody, respOut, useAuth)
+	if err != nil && useAuth && status == http.StatusUnauthorized && c.cred != nil && strings.TrimSpace(c.cred.RefreshToken) != "" {
+		if _, rerr := c.RefreshAccessToken(ctx); rerr == nil {
+			return c.doJSONOnce(ctx, method, path, reqBody, respOut, useAuth)
+		}
+	}
+	return status, raw, err
+}
+
+func (c *Client) doJSONOnce(ctx context.Context, method, path string, reqBody any, respOut any, useAuth bool) (int, []byte, error) {
 	var bodyReader io.Reader
 	if reqBody != nil {
 		b, err := json.Marshal(reqBody)
@@ -224,9 +342,10 @@ func (c *Client) PollDeviceLogin(ctx context.Context, deviceCode string) (*infra
 		RefreshToken string     `json:"refresh_token"`
 		Username     string     `json:"username"`
 		Email        string     `json:"email"`
-		ExpiresIn       int64      `json:"expires_in"`
-		ExpiresAt       *time.Time `json:"expires_at"`
-		AccessExpiresAt *time.Time `json:"access_expires_at"`
+		ExpiresIn        int64      `json:"expires_in"`
+		ExpiresAt        *time.Time `json:"expires_at"`
+		AccessExpiresAt  *time.Time `json:"access_expires_at"`
+		RefreshExpiresAt *time.Time `json:"refresh_expires_at"`
 	}
 	if err := json.Unmarshal(raw, &payload); err != nil {
 		return nil, fmt.Errorf("decode device login response: %w", err)
@@ -252,8 +371,9 @@ func (c *Client) PollDeviceLogin(ctx context.Context, deviceCode string) (*infra
 		RefreshToken: payload.RefreshToken,
 		Username:     payload.Username,
 		Email:        payload.Email,
-		ExpiresAt:    exp,
-		UpdatedAt:    now,
+		ExpiresAt:        exp,
+		RefreshExpiresAt: payload.RefreshExpiresAt,
+		UpdatedAt:        now,
 	}, nil
 }
 

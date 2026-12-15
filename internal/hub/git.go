@@ -28,6 +28,32 @@ func (c *Client) gitAuthArgs() []string {
 	return []string{"-c", "http.extraHeader=Authorization: Bearer " + tok}
 }
 
+func isGitAuthError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "could not read username") ||
+		strings.Contains(msg, "authentication failed") ||
+		strings.Contains(msg, "terminal prompts disabled") ||
+		strings.Contains(msg, "http 401") ||
+		strings.Contains(msg, "status 401") ||
+		strings.Contains(msg, "401 unauthorized")
+}
+
+func (c *Client) runAuthenticatedGit(ctx context.Context, repoDir string, gitArgs ...string) error {
+	_ = c.EnsureFreshToken(ctx)
+	args := append(c.gitAuthArgs(), gitArgs...)
+	_, err := infra.RunGit(ctx, repoDir, nil, args...)
+	if err != nil && isGitAuthError(err) && c.cred != nil && strings.TrimSpace(c.cred.RefreshToken) != "" {
+		if _, rerr := c.RefreshAccessToken(ctx); rerr == nil {
+			args = append(c.gitAuthArgs(), gitArgs...)
+			_, err = infra.RunGit(ctx, repoDir, nil, args...)
+		}
+	}
+	return err
+}
+
 // Clone clones owner/name from the Hub into destDir using authenticated Git when credentials exist.
 func (c *Client) Clone(ctx context.Context, owner, name, destDir string) error {
 	if err := validateRepoCoords(owner, name); err != nil {
@@ -36,9 +62,7 @@ func (c *Client) Clone(ctx context.Context, owner, name, destDir string) error {
 	if strings.TrimSpace(destDir) == "" {
 		return errors.New("destination directory is required")
 	}
-	args := append(c.gitAuthArgs(), "clone", c.RepoGitURL(owner, name), destDir)
-	_, err := infra.RunGit(ctx, "", nil, args...)
-	return err
+	return c.runAuthenticatedGit(ctx, "", "clone", c.RepoGitURL(owner, name), destDir)
 }
 
 // Fetch runs git fetch against remote in repoDir with Hub bearer authentication when configured.
@@ -49,9 +73,7 @@ func (c *Client) Fetch(ctx context.Context, repoDir, remote string) error {
 	if strings.TrimSpace(remote) == "" {
 		remote = "origin"
 	}
-	args := append(c.gitAuthArgs(), "fetch", remote)
-	_, err := infra.RunGit(ctx, repoDir, nil, args...)
-	return err
+	return c.runAuthenticatedGit(ctx, repoDir, "fetch", remote)
 }
 
 // Push runs git push against remote (with optional refspec) in repoDir with Hub bearer authentication.
@@ -62,10 +84,9 @@ func (c *Client) Push(ctx context.Context, repoDir, remote, refspec string) erro
 	if strings.TrimSpace(remote) == "" {
 		remote = "origin"
 	}
-	args := append(c.gitAuthArgs(), "push", remote)
+	gitArgs := []string{"push", remote}
 	if strings.TrimSpace(refspec) != "" {
-		args = append(args, refspec)
+		gitArgs = append(gitArgs, refspec)
 	}
-	_, err := infra.RunGit(ctx, repoDir, nil, args...)
-	return err
+	return c.runAuthenticatedGit(ctx, repoDir, gitArgs...)
 }
