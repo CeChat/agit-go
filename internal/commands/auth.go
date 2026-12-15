@@ -49,10 +49,36 @@ func addAuthCommands(root *cobra.Command, app *App) {
 			}
 			if !app.Flags.JSON {
 				fmt.Fprintf(app.Out, "Open %s and enter code: %s\n", start.VerificationURI, start.UserCode)
+				fmt.Fprintf(app.Out, "Waiting for browser authorization...\n")
 			}
-			cred, err := client.PollDeviceLogin(cmd.Context(), start.DeviceCode)
-			if err != nil {
-				return exitcode.Wrap(exitcode.Auth, err)
+			interval := time.Duration(start.Interval) * time.Second
+			if interval <= 0 {
+				interval = 5 * time.Second
+			}
+			expires := time.Duration(start.ExpiresIn) * time.Second
+			if expires <= 0 {
+				expires = 10 * time.Minute
+			}
+			deadline := time.Now().Add(expires)
+			var cred *infra.Credential
+			for {
+				cred, err = client.PollDeviceLogin(cmd.Context(), start.DeviceCode)
+				if err == nil {
+					break
+				}
+				if !errors.Is(err, hub.ErrAuthorizationPending) {
+					return exitcode.Wrap(exitcode.Auth, err)
+				}
+				if time.Now().After(deadline) {
+					return exitcode.Wrap(exitcode.Auth, errors.New("device login timed out waiting for authorization"))
+				}
+				timer := time.NewTimer(interval)
+				select {
+				case <-cmd.Context().Done():
+					timer.Stop()
+					return exitcode.Wrap(exitcode.Auth, cmd.Context().Err())
+				case <-timer.C:
+				}
 			}
 			if err := infra.SaveCredential(cred); err != nil {
 				return err
@@ -102,7 +128,7 @@ func addAuthCommands(root *cobra.Command, app *App) {
 				return err
 			}
 			if cred == nil {
-				return exitcode.Wrap(exitcode.Auth, fmt.Errorf("not logged in to %s; run `agit login`", hubURL))
+				return exitcode.Wrap(exitcode.Auth, fmt.Errorf("not logged in to %s; run `aggo login`", hubURL))
 			}
 			if whoamiCheck {
 				client, err := hub.NewClient(hubURL)
