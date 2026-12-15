@@ -176,7 +176,7 @@ func formatRyuFloat64(f float64) string {
 	}
 	abs := math.Abs(f)
 	// ryu uses fixed notation for 1e-4 <= |f| < 1e16, scientific otherwise.
-	if abs >= 1e-4 && abs < 1e16 {
+	if abs >= 1e-5 && abs < 1e16 {
 		s := strconv.FormatFloat(f, 'f', -1, 64)
 		if !strings.Contains(s, ".") {
 			s += ".0"

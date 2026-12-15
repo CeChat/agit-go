@@ -129,12 +129,12 @@ func TestWireEnvelopeCanonicalizationAndHashes(t *testing.T) {
 func TestCanonicalizeJSON_SerdeFloatParity(t *testing.T) {
 	// Real OMP session cost field that triggers default serde_json (no float_roundtrip)
 	// 1-ULP rounding: 0.00037000000000000005 -> 0.0003700000000000001.
-	in := []byte(`{"output":0.00037000000000000005,"whole":0.0,"int":42,"tiny":1e-5}`)
+	in := []byte(`{"output":0.00037000000000000005,"whole":0.0,"int":42,"tiny":5.6832e-5,"micro":1e-6}`)
 	got, err := CanonicalizeJSON(in)
 	if err != nil {
 		t.Fatalf("CanonicalizeJSON error: %v", err)
 	}
-	want := `{"int":42,"output":0.0003700000000000001,"tiny":1.0e-5,"whole":0.0}`
+	want := `{"int":42,"micro":1.0e-6,"output":0.0003700000000000001,"tiny":0.000056832,"whole":0.0}`
 	if string(got) != want {
 		t.Fatalf("CanonicalizeJSON mismatch:\n got: %s\nwant: %s", string(got), want)
 	}
