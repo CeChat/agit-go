@@ -155,24 +155,8 @@ func stripJSONPrefix(raw []byte, startByte byte) []byte {
 }
 
 func querySQLiteSessions(dbPath string) ([]sqliteSessionRow, error) {
-	if sqlite3Bin, err := exec.LookPath("sqlite3"); err == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), sqliteCmdTimeout)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, sqlite3Bin, "-readonly", "-json", "-cmd", ".timeout 5000", "--", dbPath,
-			"SELECT id, COALESCE(title, '') AS title, COALESCE(directory, '') AS directory, COALESCE(parent_id, '') AS parent_id, COALESCE(time_created, 0) AS time_created, COALESCE(time_updated, 0) AS time_updated FROM session ORDER BY time_updated DESC;")
-		out, err := cmd.Output()
-		if err == nil {
-			trimmed := bytes.TrimSpace(out)
-			if len(trimmed) == 0 {
-				return nil, nil
-			}
-			var rows []sqliteSessionRow
-			if json.Unmarshal(trimmed, &rows) == nil {
-				return rows, nil
-			}
-		}
-	}
-
+	// Prefer single-connection python3 read transaction so session_v2 and
+	// legacy session tables are merged atomically with V2 precedence.
 	if pyBin, err := exec.LookPath("python3"); err == nil {
 		ctx, cancel := context.WithTimeout(context.Background(), sqliteCmdTimeout)
 		defer cancel()
@@ -187,6 +171,55 @@ func querySQLiteSessions(dbPath string) ([]sqliteSessionRow, error) {
 			if json.Unmarshal(trimmed, &rows) == nil {
 				return rows, nil
 			}
+		}
+	}
+
+	if sqlite3Bin, err := exec.LookPath("sqlite3"); err == nil {
+		runList := func(table string) ([]sqliteSessionRow, error) {
+			ctx, cancel := context.WithTimeout(context.Background(), sqliteCmdTimeout)
+			defer cancel()
+			q := fmt.Sprintf("SELECT id, COALESCE(title, '') AS title, COALESCE(directory, '') AS directory, COALESCE(parent_id, '') AS parent_id, COALESCE(time_created, 0) AS time_created, COALESCE(time_updated, 0) AS time_updated FROM %s ORDER BY time_updated DESC;", table)
+			cmd := exec.CommandContext(ctx, sqlite3Bin, "-readonly", "-json", "-cmd", ".timeout 5000", "--", dbPath, q)
+			out, err := cmd.Output()
+			if err != nil {
+				return nil, err
+			}
+			trimmed := bytes.TrimSpace(out)
+			if len(trimmed) == 0 {
+				return nil, nil
+			}
+			var rows []sqliteSessionRow
+			if err := json.Unmarshal(trimmed, &rows); err != nil {
+				return nil, err
+			}
+			return rows, nil
+		}
+		v2Rows, v2Err := runList("session_v2")
+		v1Rows, v1Err := runList("session")
+		if v2Err == nil || v1Err == nil {
+			seen := make(map[string]struct{}, len(v2Rows)+len(v1Rows))
+			merged := make([]sqliteSessionRow, 0, len(v2Rows)+len(v1Rows))
+			for _, r := range v2Rows {
+				if r.ID == "" {
+					continue
+				}
+				seen[r.ID] = struct{}{}
+				merged = append(merged, r)
+			}
+			for _, r := range v1Rows {
+				if r.ID == "" {
+					continue
+				}
+				if _, dup := seen[r.ID]; dup {
+					continue
+				}
+				seen[r.ID] = struct{}{}
+				merged = append(merged, r)
+			}
+			sort.Slice(merged, func(i, j int) bool {
+				return merged[i].TimeUpdated > merged[j].TimeUpdated
+			})
+			return merged, nil
 		}
 	}
 
