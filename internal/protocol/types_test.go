@@ -86,3 +86,27 @@ func TestPermissionModeMethods(t *testing.T) {
 		})
 	}
 }
+
+func TestPermissionModeLoosensFromAndWireDTOs(t *testing.T) {
+	if !PermissionDefault.LoosensFrom(PermissionPlan) {
+		t.Error("expected plan -> default to loosen guard")
+	}
+	if PermissionAuto.LoosensFrom(PermissionBypass) {
+		t.Error("expected bypass -> auto to tighten guard, not loosen")
+	}
+	if PermissionDefault.LoosensFrom(PermissionDefault) {
+		t.Error("expected default -> default not to loosen")
+	}
+
+	ref := NativeSourceRef{SourceID: "src-1", Generation: 2}
+	sref := ref.SessionRef("thread-abc")
+	if len(sref) != len("local-")+64 || sref[:6] != "local-" {
+		t.Fatalf("unexpected SessionRef format: %q", sref)
+	}
+	if ref.SessionRef("thread-abc") != sref {
+		t.Fatal("SessionRef must be deterministic")
+	}
+	if ref.SessionRef("thread-def") == sref {
+		t.Fatal("SessionRef must vary by native thread id")
+	}
+}

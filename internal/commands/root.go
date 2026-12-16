@@ -3,6 +3,7 @@ package commands
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -26,12 +27,14 @@ var Version = "0.3.5"
 
 // GlobalFlags holds CLI-wide output and interaction flags.
 type GlobalFlags struct {
-	JSON    bool
-	NoColor bool
-	Yes     bool
-	Quiet   bool
-	TUI     bool
-	NoTUI   bool
+	JSON        bool
+	JSONVersion string
+	NoColor     bool
+	Yes         bool
+	Quiet       bool
+	Directory   string
+	TUI         bool
+	NoTUI       bool
 }
 
 // App carries shared CLI state and I/O streams.
@@ -63,11 +66,23 @@ func (a *App) Theme() *ui.Theme {
 	return ui.PlainTheme()
 }
 
+func (a *App) emitJSONWithVersion(cmdName string, code exitcode.Code, data any, errMsg string) error {
+	v := strings.ToLower(strings.TrimSpace(a.Flags.JSONVersion))
+	if v == "1" || v == "v1" {
+		env := ui.NewJSONEnvelope(cmdName, code, data, errMsg)
+		env.SchemaVersion = 1
+		enc := json.NewEncoder(a.Out)
+		enc.SetIndent("", "  ")
+		return enc.Encode(env)
+	}
+	return ui.EmitJSON(a.Out, cmdName, code, data, errMsg)
+}
+
 // EmitResult writes either a structured JSON envelope (when --json is set) or runs plainFn.
 func (a *App) EmitResult(cmdName string, data any, plainFn func() error) error {
 	if a.Flags.JSON {
 		a.jsonEmitted = true
-		return ui.EmitJSON(a.Out, cmdName, exitcode.Ok, data, "")
+		return a.emitJSONWithVersion(cmdName, exitcode.Ok, data, "")
 	}
 	if plainFn != nil {
 		return plainFn()
@@ -79,7 +94,7 @@ func (a *App) EmitResult(cmdName string, data any, plainFn func() error) error {
 // and marks JSON output as already emitted so Execute() will not emit a duplicate envelope.
 func (a *App) EmitJSONError(cmdName string, code exitcode.Code, data any, errMsg string) error {
 	a.jsonEmitted = true
-	return ui.EmitJSON(a.Out, cmdName, code, data, errMsg)
+	return a.emitJSONWithVersion(cmdName, code, data, errMsg)
 }
 
 // ResolveTarget resolves an explicit ref string or falls back to the current workspace binding.
@@ -161,7 +176,19 @@ func NewRootCmd(app *App) *cobra.Command {
 		Version:       Version,
 		SilenceUsage:  true,
 		SilenceErrors: true,
-		PersistentPreRun: func(cmd *cobra.Command, args []string) {
+		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+			if v := strings.ToLower(strings.TrimSpace(app.Flags.JSONVersion)); v != "" {
+				switch v {
+				case "1", "v1", "2", "v2":
+				default:
+					return exitcode.Wrap(exitcode.Usage, fmt.Errorf("unsupported --json-version %q (expected 1 or 2)", app.Flags.JSONVersion))
+				}
+			}
+			if dir := strings.TrimSpace(app.Flags.Directory); dir != "" {
+				if err := os.Chdir(dir); err != nil {
+					return exitcode.Wrap(exitcode.Usage, fmt.Errorf("cannot change directory to %q: %w", dir, err))
+				}
+			}
 			if app.Flags.NoColor {
 				_ = os.Setenv("NO_COLOR", "1")
 			}
@@ -177,6 +204,7 @@ func NewRootCmd(app *App) *cobra.Command {
 			if app.Flags.NoTUI || app.Flags.JSON {
 				_ = os.Setenv("AGIT_TUI", "0")
 			}
+			return nil
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runInteractiveHome(cmd.Context(), app)
@@ -185,9 +213,11 @@ func NewRootCmd(app *App) *cobra.Command {
 
 	pf := root.PersistentFlags()
 	pf.BoolVar(&app.Flags.JSON, "json", false, "emit structured JSON output")
+	pf.StringVar(&app.Flags.JSONVersion, "json-version", "", "select JSON contract version (1 or 2)")
 	pf.BoolVar(&app.Flags.NoColor, "no-color", false, "disable ANSI colors")
 	pf.BoolVarP(&app.Flags.Yes, "yes", "y", false, "assume yes for prompts")
 	pf.BoolVarP(&app.Flags.Quiet, "quiet", "q", false, "suppress non-essential output")
+	pf.StringVarP(&app.Flags.Directory, "directory", "C", "", "act as if run in this directory")
 	pf.BoolVar(&app.Flags.TUI, "tui", false, "enable interactive TUI")
 	pf.BoolVar(&app.Flags.NoTUI, "no-tui", false, "disable interactive TUI")
 
@@ -198,6 +228,7 @@ func NewRootCmd(app *App) *cobra.Command {
 	// Register command groups
 	addAuthCommands(root, app)
 	addRepoCommands(root, app)
+	addFrontCommands(root, app)
 	addSessionCommands(root, app)
 	addInspectCommands(root, app)
 	addMergeRemoteCommands(root, app)
@@ -283,7 +314,7 @@ func Execute() int {
 	}
 	if app.Flags.JSON {
 		if !app.jsonEmitted {
-			_ = ui.EmitJSON(app.Out, "aggo", code, nil, err.Error())
+			_ = app.emitJSONWithVersion("aggo", code, nil, err.Error())
 		}
 	} else {
 		fmt.Fprintf(app.ErrOut, "error: %v\n", err)

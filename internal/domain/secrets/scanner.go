@@ -1,6 +1,8 @@
 package secrets
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"regexp"
 	"sort"
@@ -35,6 +37,17 @@ type Finding struct {
 	Entropy     float64  `json:"entropy"`
 }
 
+// ValueHash returns the deterministic SHA-256 hex digest of the finding's matched secret.
+func (f Finding) ValueHash() string {
+	return HashSecret(f.Match)
+}
+
+// HashSecret computes the SHA-256 hex digest of a secret value for safe state comparison.
+func HashSecret(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
 // Options configures a Scanner instance.
 type Options struct {
 	// Rules overrides the default built-in rules when non-nil.
@@ -43,6 +56,8 @@ type Options struct {
 	CustomSecrets []string
 	// Allowlist lists exact secret strings to ignore.
 	Allowlist []string
+	// AllowlistHashes lists SHA-256 hex hashes of secret values to ignore.
+	AllowlistHashes []string
 	// IgnorePatterns lists regex patterns; any match whose value matches one is ignored.
 	IgnorePatterns []string
 	// DisableEntropy disables the Shannon entropy assignment detector when true.
@@ -59,6 +74,7 @@ type Scanner struct {
 	rules            []Rule
 	customLiterals   []string // sorted longest-first for deterministic overlap handling
 	allowlist        map[string]struct{}
+	allowlistHashes  map[string]struct{}
 	ignoreRegexes    []*regexp.Regexp
 	disableEntropy   bool
 	entropyThreshold float64
@@ -86,6 +102,14 @@ func New(opts Options) (*Scanner, error) {
 	for _, a := range opts.Allowlist {
 		if a != "" {
 			allow[a] = struct{}{}
+		}
+	}
+
+	allowHashes := make(map[string]struct{}, len(opts.AllowlistHashes))
+	for _, h := range opts.AllowlistHashes {
+		h = strings.ToLower(strings.TrimSpace(h))
+		if h != "" {
+			allowHashes[h] = struct{}{}
 		}
 	}
 
@@ -133,6 +157,7 @@ func New(opts Options) (*Scanner, error) {
 		rules:            rules,
 		customLiterals:   literals,
 		allowlist:        allow,
+		allowlistHashes:  allowHashes,
 		ignoreRegexes:    ignoreRegexes,
 		disableEntropy:   opts.DisableEntropy,
 		entropyThreshold: threshold,
@@ -153,6 +178,7 @@ func (s *Scanner) ScanText(text string) []Finding {
 	}
 
 	lineIndex := buildLineIndex(text)
+	lowerText := strings.ToLower(text)
 	var candidates []candidate
 
 	// 1. Custom literal dictionary (highest priority so registered low-entropy
@@ -188,9 +214,12 @@ func (s *Scanner) ScanText(text string) []Finding {
 		}
 	}
 
-	// 2. Built-in / configured regex rules.
+	// 2. Built-in / configured regex rules (with fast keyword prefiltering).
 	for _, rule := range s.rules {
 		if rule.Pattern == nil {
+			continue
+		}
+		if len(rule.Keywords) > 0 && !containsAny(lowerText, rule.Keywords) {
 			continue
 		}
 		if rule.CaptureGroup > 0 {
@@ -202,7 +231,8 @@ func (s *Scanner) ScanText(text string) []Finding {
 				}
 				start, end := loc[gIdx], loc[gIdx+1]
 				val := text[start:end]
-				if rule.ExcludePrefix != "" && strings.HasPrefix(val, rule.ExcludePrefix) {
+				ent := ShannonEntropy(val)
+				if !ruleAcceptsMatch(rule, val, ent) {
 					continue
 				}
 				if s.isIgnored(text, lineIndex, start, val, rule.ID, rule.Severity) {
@@ -218,7 +248,7 @@ func (s *Scanner) ScanText(text string) []Finding {
 						Line:        lineIndex.lineOf(start),
 						Start:       start,
 						End:         end,
-						Entropy:     ShannonEntropy(val),
+						Entropy:     ent,
 					},
 					priority: rule.Priority,
 				})
@@ -228,7 +258,8 @@ func (s *Scanner) ScanText(text string) []Finding {
 			for _, loc := range matches {
 				start, end := loc[0], loc[1]
 				val := text[start:end]
-				if rule.ExcludePrefix != "" && strings.HasPrefix(val, rule.ExcludePrefix) {
+				ent := ShannonEntropy(val)
+				if !ruleAcceptsMatch(rule, val, ent) {
 					continue
 				}
 				if s.isIgnored(text, lineIndex, start, val, rule.ID, rule.Severity) {
@@ -244,7 +275,7 @@ func (s *Scanner) ScanText(text string) []Finding {
 						Line:        lineIndex.lineOf(start),
 						Start:       start,
 						End:         end,
-						Entropy:     ShannonEntropy(val),
+						Entropy:     ent,
 					},
 					priority: rule.Priority,
 				})
@@ -305,6 +336,41 @@ func (s *Scanner) ScanText(text string) []Finding {
 	return resolveOverlaps(candidates)
 }
 
+func containsAny(lowerText string, keywords []string) bool {
+	for _, kw := range keywords {
+		if kw != "" && strings.Contains(lowerText, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func ruleAcceptsMatch(rule Rule, val string, ent float64) bool {
+	if val == "" {
+		return false
+	}
+	if rule.ExcludePrefix != "" && strings.HasPrefix(val, rule.ExcludePrefix) {
+		return false
+	}
+	if rule.MinEntropy > 0 && ent < rule.MinEntropy {
+		return false
+	}
+	if len(rule.Stopwords) > 0 {
+		lv := strings.ToLower(val)
+		for _, sw := range rule.Stopwords {
+			if sw != "" && strings.Contains(lv, sw) {
+				return false
+			}
+		}
+	}
+	for _, are := range rule.AllowRegexes {
+		if are != nil && are.MatchString(val) {
+			return false
+		}
+	}
+	return true
+}
+
 // ScanSession scans all textual fields of an adapter.Session (title, cwd, event text, and paths).
 func (s *Scanner) ScanSession(session *adapter.Session) []Finding {
 	if session == nil {
@@ -333,6 +399,11 @@ func (s *Scanner) ScanSession(session *adapter.Session) []Finding {
 func (s *Scanner) isIgnored(text string, li lineIndex, start int, val, ruleID string, severity Severity) bool {
 	if _, ok := s.allowlist[val]; ok {
 		return true
+	}
+	if len(s.allowlistHashes) > 0 {
+		if _, ok := s.allowlistHashes[HashSecret(val)]; ok {
+			return true
+		}
 	}
 	if ruleID != "custom_secret" && severity != SeverityCritical {
 		lineText := li.lineText(text, start)

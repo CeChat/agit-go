@@ -103,15 +103,33 @@ func (a *Adapter) SkillDir() (string, error) {
 	return filepath.Join(dir, "skills", "agit"), nil
 }
 
-func (a *Adapter) StartCommand(_ string) string {
-	return "claude"
+func (a *Adapter) StartCommand(cwd string) string {
+	return a.StartCommandWith(cwd, "")
 }
 
-func (a *Adapter) ResumeCommand(sessionID string, _ string, _ string, prompt string) string {
+// StartCommandWith returns the command to start Claude Code with an optional
+// --append-system-prompt context string (upstream Rust parity).
+func (a *Adapter) StartCommandWith(_ string, systemPrompt string) string {
+	if strings.TrimSpace(systemPrompt) == "" {
+		return "claude"
+	}
+	return "claude --append-system-prompt " + adapter.ShellQuote(systemPrompt)
+}
+
+func (a *Adapter) ResumeCommand(sessionID string, sessionPath string, cwd string, prompt string) string {
+	return a.ResumeCommandWithSystem(sessionID, sessionPath, cwd, prompt, "")
+}
+
+// ResumeCommandWithSystem returns the command to resume a Claude Code session
+// with optional --append-system-prompt and prompt arguments.
+func (a *Adapter) ResumeCommandWithSystem(sessionID string, _ string, _ string, prompt string, systemPrompt string) string {
 	if sessionID == "" {
 		return ""
 	}
 	cmd := "claude --resume " + adapter.ShellQuote(sessionID)
+	if strings.TrimSpace(systemPrompt) != "" {
+		cmd += " --append-system-prompt " + adapter.ShellQuote(systemPrompt)
+	}
 	if prompt != "" {
 		cmd += " " + adapter.ShellQuote(prompt)
 	}
@@ -182,8 +200,14 @@ func inspectFile(path string) (adapter.SessionRef, bool) {
 	}
 	defer f.Close()
 
-	id := strings.TrimSuffix(filepath.Base(path), ".jsonl")
+	baseID := strings.TrimSuffix(filepath.Base(path), ".jsonl")
+	if strings.HasPrefix(baseID, "agent-") {
+		return adapter.SessionRef{}, false
+	}
+	id := baseID
 	var cwd, title, preview string
+	sawSidechainField := false
+	isSidechainSession := false
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	for n := 0; sc.Scan() && n < 40; n++ {
@@ -195,6 +219,15 @@ func inspectFile(path string) (adapter.SessionRef, bool) {
 		if json.Unmarshal([]byte(line), &rec) != nil {
 			continue
 		}
+		if !sawSidechainField {
+			if scFlag, ok := rec["isSidechain"].(bool); ok {
+				sawSidechainField = true
+				isSidechainSession = scFlag
+			}
+		}
+		if boolVal(rec["isSidechain"]) || boolVal(rec["isMeta"]) {
+			continue
+		}
 		if sid := strVal(rec["sessionId"]); sid != "" {
 			id = sid
 		}
@@ -202,8 +235,8 @@ func inspectFile(path string) (adapter.SessionRef, bool) {
 			cwd = c
 		}
 		switch strVal(rec["type"]) {
-		case "custom-title":
-			if t := firstNonEmpty(strVal(rec["customTitle"]), strVal(rec["title"])); t != "" {
+		case "custom-title", "ai-title":
+			if t := firstNonEmpty(strVal(rec["customTitle"]), strVal(rec["aiTitle"]), strVal(rec["title"])); t != "" {
 				title = t
 			}
 		case "summary":
@@ -217,6 +250,9 @@ func inspectFile(path string) (adapter.SessionRef, bool) {
 				}
 			}
 		}
+	}
+	if isSidechainSession || strings.HasPrefix(id, "agent-") {
+		return adapter.SessionRef{}, false
 	}
 	return adapter.SessionRef{
 		ID:        id,
@@ -256,6 +292,9 @@ func (a *Adapter) Parse(raw []byte) (*adapter.Session, error) {
 		}
 		if cwd := strVal(rec["cwd"]); cwd != "" && sess.Cwd == "" {
 			sess.Cwd = cwd
+		}
+		if boolVal(rec["isSidechain"]) || boolVal(rec["isMeta"]) {
+			continue
 		}
 		ts := strVal(rec["timestamp"])
 		ln := lineNum
@@ -380,8 +419,8 @@ func (a *Adapter) Parse(raw []byte) (*adapter.Session, error) {
 				}
 			}
 
-		case "custom-title":
-			if t := firstNonEmpty(strVal(rec["customTitle"]), strVal(rec["title"])); t != "" {
+		case "custom-title", "ai-title":
+			if t := firstNonEmpty(strVal(rec["customTitle"]), strVal(rec["aiTitle"]), strVal(rec["title"])); t != "" {
 				sess.Title = t
 			}
 
@@ -751,4 +790,9 @@ func sanitizeFilenameID(id string) string {
 		return "session"
 	}
 	return s
+}
+
+func boolVal(v any) bool {
+	b, _ := v.(bool)
+	return b
 }

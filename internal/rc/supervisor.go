@@ -32,6 +32,7 @@ var (
 // StartSessionOptions configures a supervised RC session.
 type StartSessionOptions struct {
 	SessionID       string                  `json:"session_id,omitempty"`
+	WorkspaceID     string                  `json:"workspace_id,omitempty"`
 	Runtime         string                  `json:"runtime"`
 	Cwd             string                  `json:"cwd,omitempty"`
 	SessionPath     string                  `json:"session_path,omitempty"`
@@ -43,6 +44,7 @@ type StartSessionOptions struct {
 	PermissionMode  protocol.PermissionMode `json:"permission_mode,omitempty"`
 	ExtraEnv        []string                `json:"extra_env,omitempty"`
 	CommandOverride *HarnessSpec            `json:"-"` // Optional override for testing
+	Adapter         HarnessAdapter          `json:"-"` // Optional bidirectional protocol adapter
 }
 
 type subscriber struct {
@@ -55,6 +57,7 @@ type managedSession struct {
 	info         protocol.SessionInfo
 	cmd          *exec.Cmd
 	stdin        io.WriteCloser
+	adapter      HarnessAdapter
 	cancel       context.CancelFunc
 	done         chan struct{}
 	seq          atomic.Uint64
@@ -64,8 +67,9 @@ type managedSession struct {
 // Supervisor manages the lifecycle, permission policy, and event streams of
 // supervised agent harness sessions.
 type Supervisor struct {
-	mu       sync.RWMutex
-	sessions map[string]*managedSession
+	mu        sync.RWMutex
+	sessions  map[string]*managedSession
+	approvals *ApprovalQueue
 
 	subMu sync.RWMutex
 	subs  map[uint64]*subscriber
@@ -78,6 +82,13 @@ func NewSupervisor() *Supervisor {
 		sessions: make(map[string]*managedSession),
 		subs:     make(map[uint64]*subscriber),
 	}
+}
+
+// SetApprovalQueue connects an interactive ApprovalQueue to receive harness approval requests.
+func (s *Supervisor) SetApprovalQueue(q *ApprovalQueue) {
+	s.mu.Lock()
+	s.approvals = q
+	s.mu.Unlock()
 }
 
 // StartSession launches a supervised harness subprocess and begins streaming its output.
@@ -96,6 +107,7 @@ func (s *Supervisor) StartSession(ctx context.Context, opts StartSessionOptions)
 	}
 
 	var spec *HarnessSpec
+	var hAdapter HarnessAdapter
 	if opts.CommandOverride != nil {
 		cp := *opts.CommandOverride
 		if cp.Runtime == "" {
@@ -109,6 +121,7 @@ func (s *Supervisor) StartSession(ctx context.Context, opts StartSessionOptions)
 		}
 		cp.PermissionMode = mode
 		spec = &cp
+		hAdapter = opts.Adapter
 	} else {
 		var err error
 		spec, err = BuildHarnessSpec(HarnessLaunchOptions{
@@ -123,6 +136,11 @@ func (s *Supervisor) StartSession(ctx context.Context, opts StartSessionOptions)
 		})
 		if err != nil {
 			return nil, err
+		}
+		if opts.Adapter != nil {
+			hAdapter = opts.Adapter
+		} else {
+			hAdapter = NewHarnessAdapter(spec.Runtime)
 		}
 	}
 
@@ -183,6 +201,7 @@ func (s *Supervisor) StartSession(ctx context.Context, opts StartSessionOptions)
 	ms := &managedSession{
 		info: protocol.SessionInfo{
 			SessionID:      sessionID,
+			WorkspaceID:    opts.WorkspaceID,
 			Runtime:        spec.Runtime,
 			Cwd:            spec.Cwd,
 			State:          protocol.SessionIdle,
@@ -195,10 +214,11 @@ func (s *Supervisor) StartSession(ctx context.Context, opts StartSessionOptions)
 			StartedAt:      now,
 			UpdatedAt:      now,
 		},
-		cmd:    cmd,
-		stdin:  stdin,
-		cancel: cancel,
-		done:   make(chan struct{}),
+		cmd:     cmd,
+		stdin:   stdin,
+		adapter: hAdapter,
+		cancel:  cancel,
+		done:    make(chan struct{}),
 	}
 
 	s.mu.Lock()
@@ -243,7 +263,9 @@ func (s *Supervisor) StartSession(ctx context.Context, opts StartSessionOptions)
 func (ms *managedSession) snapshot() protocol.SessionInfo {
 	ms.mu.Lock()
 	defer ms.mu.Unlock()
-	return ms.info
+	cp := ms.info
+	cp.LastSeq = ms.seq.Load()
+	return cp
 }
 
 func (s *Supervisor) streamPipe(ms *managedSession, r io.Reader, isStderr bool) {
@@ -252,6 +274,36 @@ func (s *Supervisor) streamPipe(ms *managedSession, r io.Reader, isStderr bool) 
 	scanner.Buffer(buf, 4*1024*1024)
 	for scanner.Scan() {
 		line := scanner.Text()
+		if !isStderr && ms.adapter != nil {
+			if evs, appr, handled := ms.adapter.DecodeOutput(line); handled {
+				ms.mu.Lock()
+				ms.info.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+				if appr != nil {
+					ms.info.State = protocol.SessionWaiting
+					appr.SessionID = ms.info.SessionID
+					if appr.WorkspaceID == "" {
+						appr.WorkspaceID = ms.info.WorkspaceID
+					}
+				} else if ms.info.State == protocol.SessionStarting {
+					ms.info.State = protocol.SessionRunning
+				}
+				ms.mu.Unlock()
+
+				if appr != nil {
+					s.mu.RLock()
+					aq := s.approvals
+					s.mu.RUnlock()
+					if aq != nil {
+						_, _, _ = aq.Enqueue(*appr)
+					}
+				}
+				for _, ev := range evs {
+					s.emit(ms, ev)
+				}
+				continue
+			}
+		}
+
 		ev := parseStreamLine(line, isStderr)
 		ms.mu.Lock()
 		ms.info.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
@@ -412,7 +464,8 @@ func (s *Supervisor) GetSession(sessionID string) (*protocol.SessionInfo, error)
 	return &info, nil
 }
 
-// SendInput writes a line of input to a running session's stdin and emits a user_prompt event.
+// SendInput writes a line of input to a running session's stdin (encoded via its
+// HarnessAdapter when present) and emits a user_prompt event.
 func (s *Supervisor) SendInput(sessionID string, input string) (protocol.Delivery, error) {
 	s.mu.RLock()
 	ms, ok := s.sessions[sessionID]
@@ -427,6 +480,14 @@ func (s *Supervisor) SendInput(sessionID string, input string) (protocol.Deliver
 		return "", ErrSessionStopped
 	}
 	payload := input
+	if ms.adapter != nil {
+		encoded, err := ms.adapter.EncodeInput(input)
+		if err != nil {
+			ms.mu.Unlock()
+			return "", fmt.Errorf("encode harness input: %w", err)
+		}
+		payload = string(encoded)
+	}
 	if !strings.HasSuffix(payload, "\n") {
 		payload += "\n"
 	}
@@ -445,6 +506,58 @@ func (s *Supervisor) SendInput(sessionID string, input string) (protocol.Deliver
 		Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
 	})
 	return protocol.DeliveryImmediate, nil
+}
+
+// SendApprovalResponse forwards an approval decision to a session's bidirectional
+// harness stdin if the session is running with a HarnessAdapter.
+func (s *Supervisor) SendApprovalResponse(sessionID string, resp protocol.ApprovalResponse) error {
+	s.mu.RLock()
+	ms, ok := s.sessions[sessionID]
+	s.mu.RUnlock()
+	if !ok || ms == nil {
+		return nil
+	}
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	if ms.adapter == nil || ms.stdin == nil || ms.info.State == protocol.SessionStopped || ms.info.State == protocol.SessionError {
+		return nil
+	}
+	encoded, err := ms.adapter.EncodeApproval(resp)
+	if err != nil {
+		return err
+	}
+	if _, err := ms.stdin.Write(append(encoded, '\n')); err != nil {
+		return err
+	}
+	if ms.info.State == protocol.SessionWaiting {
+		ms.info.State = protocol.SessionRunning
+		ms.info.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	return nil
+}
+
+// InterruptSession sends a protocol-level interrupt to a running session's harness.
+func (s *Supervisor) InterruptSession(sessionID string) error {
+	s.mu.RLock()
+	ms, ok := s.sessions[sessionID]
+	s.mu.RUnlock()
+	if !ok || ms == nil {
+		return ErrSessionNotFound
+	}
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	if ms.info.State == protocol.SessionStopped || ms.info.State == protocol.SessionError || ms.stdin == nil {
+		return ErrSessionStopped
+	}
+	if ms.adapter != nil {
+		encoded, err := ms.adapter.EncodeInterrupt()
+		if err != nil {
+			return err
+		}
+		_, err = ms.stdin.Write(append(encoded, '\n'))
+		return err
+	}
+	return nil
 }
 
 // SetPermissionMode updates a session's permission mode while enforcing:

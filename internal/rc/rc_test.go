@@ -996,3 +996,490 @@ func TestDaemonWSQueryTokenFallback(t *testing.T) {
 		t.Fatalf("ws read health: resp=%+v err=%v", resp, err)
 	}
 }
+
+func TestGrantsValidationAndPersistence(t *testing.T) {
+	for _, ok := range []string{"git", "cargo", "npm", "make", "go", "python3", "clang++"} {
+		if !IsBareCommandName(ok) {
+			t.Errorf("IsBareCommandName(%q) = false, want true", ok)
+		}
+	}
+	for _, bad := range []string{"", " git", "git ", "/usr/bin/curl", "./x", "../x", ".hidden", "sh -c 'curl x'", "git;curl", "git|sh", "git$(x)", "a/b"} {
+		if IsBareCommandName(bad) {
+			t.Errorf("IsBareCommandName(%q) = true, want false", bad)
+		}
+	}
+
+	home := t.TempDir()
+	t.Setenv("AGIT_HOME", home)
+
+	gs := NewGrantStore("")
+	cmds, err := gs.Grant("ws-1", "cargo")
+	if err != nil || len(cmds) != 1 || cmds[0] != "cargo" {
+		t.Fatalf("Grant failed: cmds=%v err=%v", cmds, err)
+	}
+	if !gs.IsGranted("ws-1", "cargo") || gs.IsGranted("ws-1", "rm") {
+		t.Fatal("unexpected IsGranted state")
+	}
+
+	// Reload from disk and verify persistence.
+	gs2 := NewGrantStore("")
+	if !gs2.IsGranted("ws-1", "cargo") {
+		t.Fatal("expected cargo grant to persist across reload")
+	}
+
+	existed, rem, err := gs2.Ungrant("ws-1", "cargo")
+	if err != nil || !existed || len(rem) != 0 {
+		t.Fatalf("Ungrant failed: existed=%v rem=%v err=%v", existed, rem, err)
+	}
+}
+
+func TestDaemonUnixIPCAndAllRCRPCs(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("AGIT_HOME", home)
+
+	d := NewDaemon(nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := d.Start(ctx, "127.0.0.1:0"); err != nil {
+		t.Fatalf("Daemon.Start: %v", err)
+	}
+	defer func() { _ = d.Stop() }()
+
+	sockPath := d.SocketPath()
+	if sockPath == "" {
+		t.Fatal("expected non-empty SocketPath")
+	}
+	// On Unix, verify 0600 permissions on the control socket.
+	if info, err := os.Stat(sockPath); err == nil {
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("control socket permissions = %o, want 0600", perm)
+		}
+	}
+
+	// Verify SUN_PATH_MAX fallback produces a short deterministic path.
+	deepDir := filepath.Join(home, strings.Repeat("nested-dir-", 12))
+	fallback := ControlSocketPathFor(deepDir)
+	if len(fallback) > 100 {
+		t.Fatalf("expected fallback socket path <= 100 bytes, got %d (%q)", len(fallback), fallback)
+	}
+
+	// 1. Upstream ControlProtocol over Unix IPC.
+	ctrlReply, err := IPCControl(ctx, sockPath, protocol.ControlRequest{Op: "status"})
+	if err != nil || ctrlReply.Reply != "status" || ctrlReply.Status == nil || ctrlReply.Status.PID != os.Getpid() {
+		t.Fatalf("unexpected IPCControl status reply: reply=%+v err=%v", ctrlReply, err)
+	}
+
+	// Helper to call RPC over Unix IPC.
+	callIPC := func(method string, params any) protocol.Frame {
+		t.Helper()
+		var rawParams json.RawMessage
+		if params != nil {
+			b, err := json.Marshal(params)
+			if err != nil {
+				t.Fatalf("marshal params: %v", err)
+			}
+			rawParams = b
+		}
+		resp, err := IPCRequest(ctx, sockPath, protocol.Frame{
+			Type:   "request",
+			ID:     "ipc-" + method,
+			Method: method,
+			Params: rawParams,
+		})
+		if err != nil {
+			t.Fatalf("IPCRequest(%s): %v", method, err)
+		}
+		return *resp
+	}
+
+	// 2. local RPC
+	localResp := callIPC(protocol.MethodLocal, nil)
+	if localResp.Error != nil || !strings.Contains(string(localResp.Result), `"running":true`) {
+		t.Fatalf("unexpected local RPC response: %+v", localResp)
+	}
+
+	// 3. sources RPC (add -> list -> remove)
+	srcAdd := callIPC(protocol.MethodSources, protocol.SourcesParams{
+		Action:   "add",
+		SourceID: "src-codex",
+		Runtime:  "codex",
+		HomePath: "/tmp/codex-home",
+	})
+	if srcAdd.Error != nil || !strings.Contains(string(srcAdd.Result), `"src-codex"`) {
+		t.Fatalf("sources add failed: %+v", srcAdd)
+	}
+	srcRm := callIPC(protocol.MethodSources, protocol.SourcesParams{Action: "remove", SourceID: "src-codex"})
+	if srcRm.Error != nil || strings.Contains(string(srcRm.Result), `"src-codex"`) {
+		t.Fatalf("sources remove failed: %+v", srcRm)
+	}
+
+	// 4. grant / grants / ungrant RPCs
+	gResp := callIPC(protocol.MethodGrant, protocol.GrantParams{WorkspaceID: "ws-alpha", Command: "git"})
+	if gResp.Error != nil || !strings.Contains(string(gResp.Result), `"git"`) {
+		t.Fatalf("grant RPC failed: %+v", gResp)
+	}
+	gsResp := callIPC(protocol.MethodGrants, protocol.GrantsParams{WorkspaceID: "ws-alpha"})
+	if gsResp.Error != nil || !strings.Contains(string(gsResp.Result), `"git"`) {
+		t.Fatalf("grants RPC failed: %+v", gsResp)
+	}
+
+	// 5. approval.request + approval.decide (operator allowed for granted command, denied for ungranted).
+	apGranted := callIPC(protocol.MethodApprovalRequest, protocol.ApprovalRequest{
+		ApprovalID:  "appr-git",
+		SessionID:   "sess-1",
+		TurnID:      "turn-1",
+		WorkspaceID: "ws-alpha",
+		Kind:        protocol.ApprovalKindExec,
+		Tool:        "Bash",
+		Summary:     "git status",
+	})
+	if apGranted.Error != nil || !strings.Contains(string(apGranted.Result), `"requires_owner":false`) {
+		t.Fatalf("expected granted git command to not require owner: %+v", apGranted)
+	}
+	decOp := d.dispatchRPC(ctx, protocol.Frame{
+		Type:   "request",
+		ID:     "dec-1",
+		Method: protocol.MethodApprovalDecide,
+		Params: json.RawMessage(`{"approval_id":"appr-git","session_id":"sess-1","decision":"allow","scope":"once"}`),
+	}, false)
+	if decOp.Error != nil {
+		t.Fatalf("expected operator to allow granted command, got error: %+v", decOp.Error)
+	}
+
+	apUngranted := callIPC(protocol.MethodApprovalRequest, protocol.ApprovalRequest{
+		ApprovalID:  "appr-rm",
+		SessionID:   "sess-1",
+		TurnID:      "turn-1",
+		WorkspaceID: "ws-alpha",
+		Kind:        protocol.ApprovalKindExec,
+		Tool:        "Bash",
+		Summary:     "rm -rf /tmp/foo",
+	})
+	if apUngranted.Error != nil || !strings.Contains(string(apUngranted.Result), `"requires_owner":true`) {
+		t.Fatalf("expected ungranted rm command to require owner: %+v", apUngranted)
+	}
+	decOpBlocked := d.dispatchRPC(ctx, protocol.Frame{
+		Type:   "request",
+		ID:     "dec-2",
+		Method: protocol.MethodApprovalDecide,
+		Params: json.RawMessage(`{"approval_id":"appr-rm","session_id":"sess-1","decision":"allow"}`),
+	}, false)
+	if decOpBlocked.Error == nil || decOpBlocked.Error.Code != -32003 {
+		t.Fatalf("expected -32003 ErrOwnerRequired for non-owner allow, got %+v", decOpBlocked)
+	}
+	decOwner := callIPC(protocol.MethodApprovalDecide, protocol.ApprovalResponse{
+		ApprovalID: "appr-rm",
+		SessionID:  "sess-1",
+		Decision:   protocol.ApprovalDeny,
+	})
+	if decOwner.Error != nil {
+		t.Fatalf("owner deny failed: %+v", decOwner)
+	}
+
+	// 6. land RPC
+	landResp := callIPC(protocol.MethodLand, protocol.LandParams{
+		Slug:    "alice/demo",
+		AgentID: "agent-uuid-1",
+		Branch:  "agit-1",
+		Runtime: "claude-code",
+		Session: "sess-land-1",
+		Cwd:     home,
+	})
+	if landResp.Error != nil || !strings.Contains(string(landResp.Result), `"landed":true`) {
+		t.Fatalf("land RPC failed: %+v", landResp)
+	}
+
+	// 7. cloud + revoke RPCs
+	cloudResp := callIPC(protocol.MethodCloud, protocol.CloudParams{
+		Action:   "enroll",
+		HubURL:   "wss://hub.example.test/rc",
+		DeviceID: "dev-test-1",
+		Token:    "tok-123",
+	})
+	if cloudResp.Error != nil || !strings.Contains(string(cloudResp.Result), `"enrolled":true`) {
+		t.Fatalf("cloud enroll failed: %+v", cloudResp)
+	}
+	revResp := callIPC(protocol.MethodRevoke, protocol.RevokeParams{DeviceID: "dev-test-1"})
+	if revResp.Error != nil || !strings.Contains(string(revResp.Result), `"revoked":true`) {
+		t.Fatalf("revoke RPC failed: %+v", revResp)
+	}
+
+	// 8. ungrant RPC
+	ugResp := callIPC(protocol.MethodUngrant, protocol.GrantParams{WorkspaceID: "ws-alpha", Command: "git"})
+	if ugResp.Error != nil || !strings.Contains(string(ugResp.Result), `"existed":true`) {
+		t.Fatalf("ungrant RPC failed: %+v", ugResp)
+	}
+}
+
+func TestTerminalPTYOpenInputResizeClose(t *testing.T) {
+	tm := NewTerminalManager()
+	defer tm.CloseAll()
+
+	evCh, unsub := tm.Subscribe("")
+	defer unsub()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	res, err := tm.Open(ctx, protocol.TerminalOpen{
+		Shell: "/bin/sh",
+		Cwd:   t.TempDir(),
+		Cols:  80,
+		Rows:  24,
+	})
+	if err != nil {
+		t.Fatalf("TerminalManager.Open: %v", err)
+	}
+	if res.TerminalID == "" || tm.Count() != 1 {
+		t.Fatalf("unexpected terminal open result: %+v (count=%d)", res, tm.Count())
+	}
+
+	if err := tm.Resize(protocol.TerminalResize{TerminalID: res.TerminalID, Cols: 100, Rows: 30}); err != nil {
+		t.Fatalf("TerminalManager.Resize: %v", err)
+	}
+
+	if err := tm.Input(protocol.TerminalInput{TerminalID: res.TerminalID, Data: "echo PTY_OK_TOKEN\nexit 0\n"}); err != nil {
+		t.Fatalf("TerminalManager.Input: %v", err)
+	}
+
+	var gotOutput, gotExit bool
+	var outBuf strings.Builder
+	deadline := time.After(4 * time.Second)
+	for !(gotOutput && gotExit) {
+		select {
+		case ev := <-evCh:
+			if ev.Output != nil && ev.Output.TerminalID == res.TerminalID {
+				outBuf.WriteString(ev.Output.Data)
+				if strings.Contains(outBuf.String(), "PTY_OK_TOKEN") {
+					gotOutput = true
+				}
+			}
+			if ev.Exited != nil && ev.Exited.TerminalID == res.TerminalID {
+				gotExit = true
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for PTY output/exit (gotOutput=%v gotExit=%v buf=%q)", gotOutput, gotExit, outBuf.String())
+		}
+	}
+}
+
+func TestHubRelayClientAndTunnelManager(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("AGIT_HOME", home)
+
+	d := NewDaemon(nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := d.Start(ctx, "127.0.0.1:0"); err != nil {
+		t.Fatalf("Daemon.Start: %v", err)
+	}
+	defer func() { _ = d.Stop() }()
+
+	// Mock Hub WebSocket server that verifies rc.register and sends a relayed health RPC.
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	relayVerified := make(chan error, 1)
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			relayVerified <- err
+			return
+		}
+		defer conn.Close()
+
+		var reg protocol.Frame
+		if err := conn.ReadJSON(&reg); err != nil {
+			relayVerified <- err
+			return
+		}
+		if reg.Method != "rc.register" {
+			relayVerified <- errors.New("expected rc.register frame, got " + reg.Method)
+			return
+		}
+		if err := conn.WriteJSON(protocol.Frame{Type: "request", ID: "hub-1", Method: protocol.MethodHealth}); err != nil {
+			relayVerified <- err
+			return
+		}
+		var resp protocol.Frame
+		if err := conn.ReadJSON(&resp); err != nil {
+			relayVerified <- err
+			return
+		}
+		if resp.ID != "hub-1" || resp.Error != nil || !strings.Contains(string(resp.Result), `"status":"ok"`) {
+			relayVerified <- errors.New("unexpected relayed health response")
+			return
+		}
+		relayVerified <- nil
+		<-ctx.Done()
+	}))
+	defer hubSrv.Close()
+
+	hubWS := "ws" + strings.TrimPrefix(hubSrv.URL, "http")
+	connResp := d.dispatchRPC(ctx, protocol.Frame{
+		Type:   "request",
+		ID:     "cloud-conn",
+		Method: protocol.MethodCloud,
+		Params: json.RawMessage(`{"action":"connect","hub_url":"` + hubWS + `","device_id":"dev-relay","token":"secret"}`),
+	}, true)
+	if connResp.Error != nil || !strings.Contains(string(connResp.Result), `"connected":true`) {
+		t.Fatalf("cloud connect failed: %+v", connResp)
+	}
+
+	select {
+	case err := <-relayVerified:
+		if err != nil {
+			t.Fatalf("Hub relay verification failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Hub relay handshake")
+	}
+
+	// Test TunnelManager via tunnel RPC (open -> list -> close).
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	defer echoLn.Close()
+	go func() {
+		for {
+			c, err := echoLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(nc net.Conn) {
+				defer nc.Close()
+				_, _ = io.Copy(nc, nc)
+			}(c)
+		}
+	}()
+
+	tunWS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		for {
+			if _, _, err := c.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer tunWS.Close()
+
+	openTun := d.dispatchRPC(ctx, protocol.Frame{
+		Type:   "request",
+		ID:     "tun-open",
+		Method: protocol.MethodTunnel,
+		Params: json.RawMessage(`{"action":"open","tunnel_id":"tun-1","ws_url":"ws` + strings.TrimPrefix(tunWS.URL, "http") + `","target_tcp":"` + echoLn.Addr().String() + `"}`),
+	}, true)
+	if openTun.Error != nil || !strings.Contains(string(openTun.Result), `"tun-1"`) {
+		t.Fatalf("tunnel open failed: %+v", openTun)
+	}
+	listTun := d.dispatchRPC(ctx, protocol.Frame{Type: "request", ID: "tun-list", Method: protocol.MethodTunnel}, true)
+	if listTun.Error != nil || !strings.Contains(string(listTun.Result), `"tun-1"`) {
+		t.Fatalf("tunnel list failed: %+v", listTun)
+	}
+	closeTun := d.dispatchRPC(ctx, protocol.Frame{
+		Type:   "request",
+		ID:     "tun-close",
+		Method: protocol.MethodTunnel,
+		Params: json.RawMessage(`{"action":"close","tunnel_id":"tun-1"}`),
+	}, true)
+	if closeTun.Error != nil || !strings.Contains(string(closeTun.Result), `"closed":true`) {
+		t.Fatalf("tunnel close failed: %+v", closeTun)
+	}
+}
+
+func TestBidirectionalHarnessAdapters(t *testing.T) {
+	// 1. Claude stream-json adapter
+	ca := NewClaudeStreamAdapter()
+	in, err := ca.EncodeInput("fix the bug")
+	if err != nil || !strings.Contains(string(in), `"type":"user"`) {
+		t.Fatalf("claude EncodeInput: %s err=%v", string(in), err)
+	}
+	intr, _ := ca.EncodeInterrupt()
+	if !strings.Contains(string(intr), `"subtype":"interrupt"`) {
+		t.Fatalf("claude EncodeInterrupt: %s", string(intr))
+	}
+	apResp, _ := ca.EncodeApproval(protocol.ApprovalResponse{
+		ApprovalID: "req-1",
+		Decision:   protocol.ApprovalAllow,
+		Scope:      protocol.ApprovalScopeSession,
+	})
+	if !strings.Contains(string(apResp), `"behavior":"allow"`) || !strings.Contains(string(apResp), `"acceptEdits"`) {
+		t.Fatalf("claude EncodeApproval: %s", string(apResp))
+	}
+	_, appr, handled := ca.DecodeOutput(`{"type":"control_request","request_id":"req-9","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"go test"}}}`)
+	if !handled || appr == nil || appr.ApprovalID != "req-9" || appr.Tool != "Bash" {
+		t.Fatalf("claude DecodeOutput approval: handled=%v appr=%+v", handled, appr)
+	}
+	evs, _, handled := ca.DecodeOutput(`{"type":"assistant","message":{"content":[{"type":"text","text":"done"},{"type":"tool_use","name":"Read","input":{"path":"a.go"}}]}}`)
+	if !handled || len(evs) != 2 || evs[0].Kind != adapter.EventAssistantReply || evs[1].Kind != adapter.EventToolUse {
+		t.Fatalf("claude DecodeOutput assistant: handled=%v evs=%+v", handled, evs)
+	}
+
+	// 2. Codex app-server adapter
+	cx := NewCodexAppServerAdapter()
+	cxIn1, _ := cx.EncodeInput("hello codex")
+	if !strings.Contains(string(cxIn1), `"method":"turn/start"`) {
+		t.Fatalf("codex start input: %s", string(cxIn1))
+	}
+	cx.DecodeOutput(`{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"th-1","turnId":"tu-1"}}`)
+	cxIn2, _ := cx.EncodeInput("steer mid-turn")
+	if !strings.Contains(string(cxIn2), `"method":"turn/steer"`) {
+		t.Fatalf("codex steer input: %s", string(cxIn2))
+	}
+	cxApprOut, _ := cx.EncodeApproval(protocol.ApprovalResponse{ApprovalID: "7", Decision: protocol.ApprovalAllow, Scope: protocol.ApprovalScopeSession})
+	if !strings.Contains(string(cxApprOut), `"acceptForSession"`) {
+		t.Fatalf("codex EncodeApproval: %s", string(cxApprOut))
+	}
+	_, cxAppr, cxHandled := cx.DecodeOutput(`{"jsonrpc":"2.0","id":"7","method":"item/commandExecution/requestApproval","params":{"command":"cargo test","turnId":"tu-1"}}`)
+	if !cxHandled || cxAppr == nil || cxAppr.ApprovalID != "7" || cxAppr.Kind != protocol.ApprovalKindExec {
+		t.Fatalf("codex DecodeOutput approval: handled=%v appr=%+v", cxHandled, cxAppr)
+	}
+
+	// 3. OpenCode & Agy adapters
+	oc := NewOpenCodeAdapter()
+	if b, err := oc.EncodeInput("hi"); err != nil || !strings.Contains(string(b), `"type":"prompt"`) {
+		t.Fatalf("opencode EncodeInput: %s err=%v", string(b), err)
+	}
+	if evs, _, ok := oc.DecodeOutput(`{"type":"text","part":{"text":"reply"}}`); !ok || len(evs) != 1 || evs[0].Text != "reply" {
+		t.Fatalf("opencode DecodeOutput: ok=%v evs=%+v", ok, evs)
+	}
+
+	ag := NewAgyAdapter()
+	if b, err := ag.EncodeInput("hi"); err != nil || !strings.Contains(string(b), `"type":"user_message"`) {
+		t.Fatalf("agy EncodeInput: %s err=%v", string(b), err)
+	}
+	if evs, _, ok := ag.DecodeOutput(`{"type":"assistant","content":"agy-reply"}`); !ok || len(evs) != 1 || evs[0].Text != "agy-reply" {
+		t.Fatalf("agy DecodeOutput: ok=%v evs=%+v", ok, evs)
+	}
+
+	// 4. Native Terminal Takeover adapter (real PTY)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	nt, err := NewNativeTerminalAdapter(ctx, PTYStartOptions{
+		Shell: "/bin/sh",
+		Args:  []string{"-c", "echo TAKEOVER_SUCCESS"},
+		Cwd:   t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewNativeTerminalAdapter: %v", err)
+	}
+	defer nt.Close()
+	buf := make([]byte, 4096)
+	var out strings.Builder
+	for {
+		n, rerr := nt.ReadOutput(buf)
+		if n > 0 {
+			out.Write(buf[:n])
+		}
+		if rerr != nil {
+			break
+		}
+	}
+	code, _ := nt.Wait()
+	if code != 0 || !strings.Contains(out.String(), "TAKEOVER_SUCCESS") {
+		t.Fatalf("native terminal takeover failed: code=%d out=%q", code, out.String())
+	}
+}

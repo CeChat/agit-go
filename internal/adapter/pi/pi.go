@@ -391,7 +391,7 @@ func (a *Adapter) Parse(raw []byte) (*adapter.Session, error) {
 			}
 			switch strVal(msg["role"]) {
 			case "user":
-				if txt := extractText(msg["content"]); txt != "" {
+				if txt := extractText(msg["content"]); txt != "" || hasImageBlock(msg["content"]) {
 					sess.Events = append(sess.Events, adapter.Event{
 						Kind:      adapter.EventUserPrompt,
 						Text:      txt,

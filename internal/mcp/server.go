@@ -23,9 +23,10 @@ type Server struct {
 	name    string
 	version string
 
-	mu    sync.RWMutex
-	order []string
-	tools map[string]registeredTool
+	mu      sync.RWMutex
+	order   []string
+	tools   map[string]registeredTool
+	aliases map[string]string
 }
 
 // NewServer constructs a new MCP server advertising the given serverInfo name and version.
@@ -40,6 +41,7 @@ func NewServer(name, version string) *Server {
 		name:    name,
 		version: version,
 		tools:   make(map[string]registeredTool),
+		aliases: make(map[string]string),
 	}
 }
 
@@ -64,6 +66,18 @@ func (s *Server) RegisterTool(def ToolDef, handler ToolHandler) {
 		def:     def,
 		handler: handler,
 	}
+}
+
+// RegisterAlias maps an alternate tool name (such as legacy "agit_status") to a
+// canonical registered tool (such as "status") for tools/call dispatch without
+// duplicating entries in tools/list.
+func (s *Server) RegisterAlias(alias, target string) {
+	if alias == "" || target == "" || alias == target {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.aliases[alias] = target
 }
 
 // Tools returns a copy of all registered tool definitions in registration order.
@@ -200,15 +214,26 @@ func invokeToolSafely(ctx context.Context, handler ToolHandler, args json.RawMes
 	return res, err, nil
 }
 
+func (s *Server) lookupTool(name string) (registeredTool, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if tool, ok := s.tools[name]; ok {
+		return tool, true
+	}
+	if target, ok := s.aliases[name]; ok {
+		tool, exists := s.tools[target]
+		return tool, exists
+	}
+	return registeredTool{}, false
+}
+
 func (s *Server) handleToolCall(ctx context.Context, id *json.RawMessage, params json.RawMessage) Response {
 	var p toolCallParams
 	if len(params) == 0 || json.Unmarshal(params, &p) != nil || p.Name == "" {
 		return errorResponse(id, ErrCodeInvalidParams, "invalid tools/call params: missing tool name")
 	}
 
-	s.mu.RLock()
-	tool, ok := s.tools[p.Name]
-	s.mu.RUnlock()
+	tool, ok := s.lookupTool(p.Name)
 	if !ok {
 		return errorResponse(id, ErrCodeInvalidParams, fmt.Sprintf("unknown tool: %s", p.Name))
 	}

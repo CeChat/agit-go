@@ -98,6 +98,7 @@ func (a *Adapter) Discover() ([]adapter.SessionRef, error) {
 	}
 	var refs []adapter.SessionRef
 	seen := make(map[string]struct{})
+	revProjects := ReverseProjects(root)
 
 	for _, subName := range []string{"tmp", "sessions"} {
 		sub := filepath.Join(root, subName)
@@ -124,6 +125,17 @@ func (a *Adapter) Discover() ([]adapter.SessionRef, error) {
 				return nil
 			}
 			if ref, ok := inspectFile(abs); ok {
+				if ref.Cwd == "" && isTmpDir {
+					// Resolve <home>/tmp/<shortID>/chats/session-*.jsonl via projects.json.
+					if rel, rerr := filepath.Rel(sub, abs); rerr == nil {
+						parts := strings.Split(filepath.ToSlash(rel), "/")
+						if len(parts) > 0 {
+							if projCwd, ok := revProjects[parts[0]]; ok {
+								ref.Cwd = projCwd
+							}
+						}
+					}
+				}
 				seen[abs] = struct{}{}
 				refs = append(refs, ref)
 			}
@@ -210,6 +222,7 @@ func (a *Adapter) Parse(raw []byte) (*adapter.Session, error) {
 		}
 	}
 
+	replay := NewReplay()
 	sc := bufio.NewScanner(bytes.NewReader(raw))
 	sc.Buffer(make([]byte, 64*1024), 16*1024*1024)
 	lineNum := 0
@@ -223,16 +236,40 @@ func (a *Adapter) Parse(raw []byte) (*adapter.Session, error) {
 		if json.Unmarshal([]byte(line), &rec) != nil {
 			continue
 		}
-		if sess.ID == "" {
-			sess.ID = firstNonEmpty(strVal(rec["sessionId"]), strVal(rec["id"]))
+		if setObj, ok := rec["$set"].(map[string]any); ok {
+			if sid := strVal(setObj["sessionId"]); sid != "" {
+				sess.ID = sid
+			}
+			if title := strVal(setObj["title"]); title != "" {
+				sess.Title = title
+			}
+			if cwd := strVal(setObj["cwd"]); cwd != "" {
+				sess.Cwd = cwd
+			}
+		} else {
+			if sid := strVal(rec["sessionId"]); sid != "" && sess.ID == "" {
+				sess.ID = sid
+			} else if sess.ID == "" && strVal(rec["type"]) == "" && strVal(rec["role"]) == "" {
+				sess.ID = strVal(rec["id"])
+			}
+			if sess.Cwd == "" {
+				sess.Cwd = strVal(rec["cwd"])
+			}
+			if sess.Title == "" {
+				sess.Title = strVal(rec["title"])
+			}
 		}
-		if sess.Cwd == "" {
-			sess.Cwd = strVal(rec["cwd"])
-		}
-		ln := lineNum
-		sess.Events = append(sess.Events, parseMsg(rec, &ln)...)
+		replay.Apply(rec, lineNum)
 	}
-	return sess, sc.Err()
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	msgs, lines := replay.Messages()
+	for i, m := range msgs {
+		ln := lines[i]
+		sess.Events = append(sess.Events, parseMsg(m, &ln)...)
+	}
+	return sess, nil
 }
 
 func parseMsg(m map[string]any, ln *int) []adapter.Event {

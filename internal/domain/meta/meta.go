@@ -123,24 +123,27 @@ type CaptureOrigin struct {
 // (`session/meta.json`), while retaining legacy/local Go fields for backward compatibility.
 type SessionMeta struct {
 	// Canonical AgentGit storage layout v1 fields:
-	Layout               LayoutVersion  `json:"layout,omitempty"`
-	Line                 LineKind       `json:"line,omitempty"`
-	Session              string         `json:"session,omitempty"`
-	SourceRef            string         `json:"source_ref,omitempty"`
-	SourceCommit         string         `json:"source_commit,omitempty"`
-	Runtime              string         `json:"runtime,omitempty"`
-	Cwd                  string         `json:"cwd,omitempty"`
-	Code                 string         `json:"code,omitempty"`
-	CwdState             *CwdState      `json:"cwd_state,omitempty"`
-	Kind                 CommitKind     `json:"kind,omitempty"`
-	Turn                 int            `json:"turn,omitempty"`
-	Completeness         Completeness   `json:"completeness,omitempty"`
-	Milestone            string         `json:"milestone,omitempty"`
-	Title                string         `json:"title,omitempty"`
-	BaselineBytes        *uint64        `json:"baseline_bytes,omitempty"`
-	RuntimeInstances     []string       `json:"runtime_instances,omitempty"`
-	CwdIsAgentRepository bool           `json:"cwd_is_agent_repository,omitempty"`
-	Capture              *CaptureOrigin `json:"capture,omitempty"`
+	Layout               LayoutVersion    `json:"layout,omitempty"`
+	Line                 LineKind         `json:"line,omitempty"`
+	Session              string           `json:"session,omitempty"`
+	SessionPrivacy       *SessionPrivacy  `json:"session_privacy,omitempty"`
+	CommitterAccount     *AccountIdentity `json:"committer_account,omitempty"`
+	ForkOrigin           *ForkOrigin      `json:"fork_origin,omitempty"`
+	SourceRef            string           `json:"source_ref,omitempty"`
+	SourceCommit         string           `json:"source_commit,omitempty"`
+	Runtime              string           `json:"runtime,omitempty"`
+	Cwd                  string           `json:"cwd,omitempty"`
+	Code                 string           `json:"code,omitempty"`
+	CwdState             *CwdState        `json:"cwd_state,omitempty"`
+	Kind                 CommitKind       `json:"kind,omitempty"`
+	Turn                 int              `json:"turn,omitempty"`
+	Completeness         Completeness     `json:"completeness,omitempty"`
+	Milestone            string           `json:"milestone,omitempty"`
+	Title                string           `json:"title,omitempty"`
+	BaselineBytes        *uint64          `json:"baseline_bytes,omitempty"`
+	RuntimeInstances     []string         `json:"runtime_instances,omitempty"`
+	CwdIsAgentRepository bool             `json:"cwd_is_agent_repository,omitempty"`
+	Capture              *CaptureOrigin   `json:"capture,omitempty"`
 
 	// Legacy / local Go metadata fields (omitempty so clean v1 files stay minimal unless populated):
 	Version      int    `json:"version,omitempty"`
@@ -297,6 +300,27 @@ func IsStoragePathFor(layout LayoutVersion, path string) bool {
 func Validate(m *SessionMeta) error {
 	if m == nil {
 		return errors.New("nil session metadata")
+	}
+	if m.SessionPrivacy != nil {
+		if !m.IsSessionLine() {
+			return errors.New("file lines cannot own session privacy")
+		}
+		if err := m.SessionPrivacy.Validate(); err != nil {
+			return err
+		}
+	}
+	if m.CommitterAccount != nil {
+		if err := m.CommitterAccount.Validate(); err != nil {
+			return err
+		}
+	}
+	if m.ForkOrigin != nil {
+		if !m.IsSessionLine() {
+			return errors.New("file lines cannot carry a fork origin")
+		}
+		if err := m.ForkOrigin.Validate(); err != nil {
+			return err
+		}
 	}
 	if m.SourceRef != "" || m.SourceCommit != "" {
 		if !m.IsSessionLine() {

@@ -382,6 +382,7 @@ func addSessionCommands(root *cobra.Command, app *App) {
 		},
 	}
 	branchCmd.Flags().StringVarP(&branchDelete, "delete", "d", "", "delete a branch")
+	attachBranchSubcommands(branchCmd, app)
 	root.AddCommand(branchCmd)
 
 	// tag

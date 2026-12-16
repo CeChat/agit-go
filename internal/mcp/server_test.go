@@ -384,3 +384,134 @@ func TestServerHardening_LineLimitVersionAndPanicRecovery(t *testing.T) {
 		t.Fatalf("expected subsequent ping to succeed, got %+v", pingResp.Error)
 	}
 }
+
+func TestUpstreamMCPToolsSchemasValidationAndAliases(t *testing.T) {
+	srv := NewServer("agit", "2.0.0")
+	srv.RegisterUpstreamTools(UpstreamHandlers{
+		Activity: func(ctx context.Context, args ActivityArgs) (ToolResult, error) {
+			return TextResult(`{"schema":"cli-output","ok":true,"result":{"format":"json","value":{"repo":"` + args.Repo + `","assistant":"` + args.Assistant + `"}}}`), nil
+		},
+		Search: func(ctx context.Context, args SearchArgs) (ToolResult, error) {
+			return JSONResult(map[string]any{"query": args.Query, "local": args.Local, "type": args.Type}), nil
+		},
+		Show: func(ctx context.Context, args ShowViewArgs) (ToolResult, error) {
+			if args.Ref == "oversized" {
+				return TextResult(strings.Repeat("a", ShowMaxBytes+10)), nil
+			}
+			return TextResult("show:" + args.Ref), nil
+		},
+		View: func(ctx context.Context, args ShowViewArgs) (ToolResult, error) {
+			return TextResult(`{"schema":"cli-output","ok":true,"result":{"format":"json","value":[{"index":1,"ref":"` + args.Ref + `"}]}}`), nil
+		},
+		Status: func(ctx context.Context) (ToolResult, error) {
+			return TextResult(`{"user":"alice","synced":true}`), nil
+		},
+		Commit: func(ctx context.Context, args CommitArgs) (ToolResult, error) {
+			return JSONResult(map[string]any{"target": args.Target, "milestone": args.Milestone}), nil
+		},
+		RCStatus: func(ctx context.Context) (ToolResult, error) {
+			return JSONResult(map[string]any{"online": true, "sessions": 0}), nil
+		},
+		RCLIST: func(ctx context.Context) (ToolResult, error) {
+			return JSONResult(map[string]any{"machines": []string{"dev-1"}}), nil
+		},
+	}, true)
+
+	// 1. tools/list exposes all 8 upstream tools in exact upstream order without alias duplicates.
+	wantOrder := []string{"activity", "search", "show", "view", "status", "commit", "rc_status", "rc_list"}
+	tools := srv.Tools()
+	if len(tools) != len(wantOrder) {
+		t.Fatalf("got %d tools, want %d", len(tools), len(wantOrder))
+	}
+	for i, want := range wantOrder {
+		if tools[i].Name != want {
+			t.Errorf("tools[%d].Name = %q, want %q", i, tools[i].Name, want)
+		}
+	}
+
+	call := func(name string, argsJSON string) ToolResult {
+		t.Helper()
+		req := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"` + name + `","arguments":` + argsJSON + `}}`
+		raw, ok := srv.HandleRequest(context.Background(), []byte(req))
+		if !ok {
+			t.Fatalf("expected response for %s", name)
+		}
+		var env struct {
+			Result ToolResult `json:"result"`
+			Error  *RPCError  `json:"error"`
+		}
+		if err := json.Unmarshal(raw, &env); err != nil {
+			t.Fatalf("unmarshal %s: %v", name, err)
+		}
+		if env.Error != nil {
+			t.Fatalf("unexpected JSON-RPC error for %s: %+v", name, env.Error)
+		}
+		return env.Result
+	}
+
+	// 2. activity: valid call unwraps CLI JSON envelope & defaults assistant="all"; unknown field rejected.
+	actRes := call("activity", `{"repo":"alice/work","author":"alice","since":"2026-10-01","before":"2026-10-02"}`)
+	if actRes.IsError || !strings.Contains(actRes.Content[0].Text, `"assistant":"all"`) || strings.Contains(actRes.Content[0].Text, `"cli-output"`) {
+		t.Fatalf("unexpected activity result: %+v", actRes)
+	}
+	if badAct := call("activity", `{"repo":"badslug","author":"a","since":"1","before":"2"}`); !badAct.IsError {
+		t.Fatalf("expected error for invalid repo slug, got %+v", badAct)
+	}
+	if badAct := call("activity", `{"repo":"a/b","author":"a","since":"1","before":"2","unknown":1}`); !badAct.IsError {
+		t.Fatalf("expected error for unknown field in activity, got %+v", badAct)
+	}
+
+	// 3. search: valid call + non-string scope rejection.
+	srchRes := call("search", `{"query":"auth","local":true,"type":"sessions"}`)
+	if srchRes.IsError || !strings.Contains(srchRes.Content[0].Text, `"auth"`) {
+		t.Fatalf("unexpected search result: %+v", srchRes)
+	}
+	if badSrch := call("search", `{"scope":123}`); !badSrch.IsError || !strings.Contains(badSrch.Content[0].Text, "invalid search scope") {
+		t.Fatalf("expected invalid search scope error, got %+v", badSrch)
+	}
+
+	// 4. show: normal + 64 KiB cap enforcement.
+	showRes := call("show", `{"ref":"a/b@main#1","page":1}`)
+	if showRes.IsError || showRes.Content[0].Text != "show:a/b@main#1" {
+		t.Fatalf("unexpected show result: %+v", showRes)
+	}
+	if bigShow := call("show", `{"ref":"oversized"}`); !bigShow.IsError || !strings.Contains(bigShow.Content[0].Text, "65536") {
+		t.Fatalf("expected 65536 byte cap error, got %+v", bigShow)
+	}
+
+	// 5. view: unwraps CLI JSON envelope.
+	viewRes := call("view", `{"ref":"a/b@main"}`)
+	if viewRes.IsError || !strings.HasPrefix(viewRes.Content[0].Text, `[{"index":1`) {
+		t.Fatalf("expected unwrapped view array, got %+v", viewRes)
+	}
+
+	// 6. commit: rejects missing target when AGIT_SESSION unset, rejects leading '-', accepts explicit target.
+	t.Setenv("AGIT_SESSION", "")
+	if noTarget := call("commit", `{}`); !noTarget.IsError || !strings.Contains(noTarget.Content[0].Text, "no session target") {
+		t.Fatalf("expected missing commit target error, got %+v", noTarget)
+	}
+	if flagTarget := call("commit", `{"target":"--all"}`); !flagTarget.IsError || !strings.Contains(flagTarget.Content[0].Text, "invalid commit target") {
+		t.Fatalf("expected leading-dash commit target error, got %+v", flagTarget)
+	}
+	okCommit := call("commit", `{"target":"alice/repo@main","milestone":"m1"}`)
+	if okCommit.IsError || !strings.Contains(okCommit.Content[0].Text, `"alice/repo@main"`) {
+		t.Fatalf("unexpected commit result: %+v", okCommit)
+	}
+
+	// 7. status, rc_status, rc_list, and backward-compatible agit_* aliases.
+	if st := call("status", `{}`); st.IsError || !strings.Contains(st.Content[0].Text, `"alice"`) {
+		t.Fatalf("unexpected status result: %+v", st)
+	}
+	if rcs := call("rc_status", `{}`); rcs.IsError || !strings.Contains(rcs.Content[0].Text, `"online": true`) {
+		t.Fatalf("unexpected rc_status result: %+v", rcs)
+	}
+	if rcl := call("rc_list", `{}`); rcl.IsError || !strings.Contains(rcl.Content[0].Text, `"dev-1"`) {
+		t.Fatalf("unexpected rc_list result: %+v", rcl)
+	}
+	if aliasSt := call("agit_status", `{}`); aliasSt.IsError || !strings.Contains(aliasSt.Content[0].Text, `"alice"`) {
+		t.Fatalf("expected agit_status alias to route to status, got %+v", aliasSt)
+	}
+	if aliasRC := call("agit_rc_status", `{}`); aliasRC.IsError || !strings.Contains(aliasRC.Content[0].Text, `"online": true`) {
+		t.Fatalf("expected agit_rc_status alias to route to rc_status, got %+v", aliasRC)
+	}
+}

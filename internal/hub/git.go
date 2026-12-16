@@ -86,6 +86,32 @@ func (c *Client) Fetch(ctx context.Context, repoDir, remote string) error {
 	return c.runAuthenticatedGit(ctx, repoDir, "fetch", "--", remote)
 }
 
+// FetchPR verifies PR metadata via GetPR and fetches refs/pr/{id} into local ref refs/agit-pr/{id}.
+func (c *Client) FetchPR(ctx context.Context, repoDir, remote string, id uint64) (*PR, error) {
+	if id == 0 {
+		return nil, errors.New("PR id must be > 0")
+	}
+	if strings.TrimSpace(repoDir) == "" {
+		return nil, errors.New("repository directory is required")
+	}
+	remote = strings.TrimSpace(remote)
+	if remote == "" {
+		remote = "origin"
+	}
+	if strings.HasPrefix(remote, "-") {
+		return nil, fmt.Errorf("invalid git remote %q: must not start with '-'", remote)
+	}
+	pr, err := c.GetPR(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	refspec := fmt.Sprintf("+refs/pr/%d:refs/agit-pr/%d", id, id)
+	if err := c.runAuthenticatedGit(ctx, repoDir, "fetch", "--", remote, refspec); err != nil {
+		return nil, err
+	}
+	return pr, nil
+}
+
 // Push runs git push against remote (with optional refspec) in repoDir with Hub bearer authentication.
 func (c *Client) Push(ctx context.Context, repoDir, remote, refspec string) error {
 	if strings.TrimSpace(repoDir) == "" {

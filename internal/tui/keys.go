@@ -1,5 +1,6 @@
-// Package tui provides an interactive terminal session picker and scrollable
-// transcript viewer built on golang.org/x/term raw mode, with clean non-TTY fallbacks.
+// Package tui provides an interactive terminal session picker, scrollable
+// transcript viewer, and full upstream TUI screens built on golang.org/x/term raw mode,
+// with deterministic headless rendering for testing and non-TTY fallbacks.
 package tui
 
 import "unicode/utf8"
@@ -20,6 +21,10 @@ const (
 	KeyPageDown
 	KeyHome
 	KeyEnd
+	KeyLeft
+	KeyRight
+	KeyTab
+	KeyBackTab
 )
 
 // Key represents a decoded key event from raw terminal bytes.
@@ -38,6 +43,8 @@ func ParseKey(buf []byte) Key {
 		return Key{Kind: KeyCtrlC}
 	case '\r', '\n':
 		return Key{Kind: KeyEnter}
+	case '\t':
+		return Key{Kind: KeyTab}
 	case 0x7f, 0x08: // DEL or BS
 		return Key{Kind: KeyBackspace}
 	case 0x1b: // ESC or CSI sequence
@@ -50,6 +57,10 @@ func ParseKey(buf []byte) Key {
 				return Key{Kind: KeyUp}
 			case 'B':
 				return Key{Kind: KeyDown}
+			case 'C':
+				return Key{Kind: KeyRight}
+			case 'D':
+				return Key{Kind: KeyLeft}
 			case 'H':
 				return Key{Kind: KeyHome}
 			case 'F':

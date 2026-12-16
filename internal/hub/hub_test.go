@@ -1,9 +1,13 @@
 package hub
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -938,4 +942,1070 @@ func TestClient_ConcurrentCredentialAccess(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestPRLifecycleAndFetch(t *testing.T) {
+	ctx := context.Background()
+	var mergeBodies []map[string]any
+
+	c, _ := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/agents/alice/notes/prs":
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode create PR body: %v", err)
+			}
+			if body["source_owner"] != "bob" || body["source_name"] != "notes" || body["expected_source_agent_id"] != "agent-bob-1" {
+				t.Errorf("unexpected create PR payload: %+v", body)
+			}
+			_ = json.NewEncoder(w).Encode(PR{
+				ID:           7,
+				Source:       "bob/notes:feat",
+				TargetBranch: "main",
+				State:        "open",
+				Title:        "Add feature",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/agents/alice/notes/prs":
+			_ = json.NewEncoder(w).Encode([]PR{
+				{ID: 7, Source: "bob/notes:feat", TargetBranch: "main", State: "open"},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/prs/7":
+			_ = json.NewEncoder(w).Encode(PR{
+				ID:           7,
+				Source:       "bob/notes:feat",
+				TargetBranch: "main",
+				State:        "open",
+				Title:        "Add feature",
+				Summary:      "Merged summary",
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/prs/7/merge":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mergeBodies = append(mergeBodies, body)
+			mode := "fast-forward"
+			if body["adopt"] != nil {
+				mode = "adopt"
+			}
+			_ = json.NewEncoder(w).Encode(PRMergeResponse{Mode: mode})
+		default:
+			http.NotFound(w, r)
+		}
+	}, "pr-tok")
+
+	created, err := c.CreatePR(ctx, "alice", "notes", CreatePRRequest{
+		SourceOwner:           "bob",
+		SourceName:            "notes",
+		ExpectedSourceAgentID: "agent-bob-1",
+		SourceBranch:          "feat",
+		SourceHead:            strings.Repeat("a", 40),
+		TargetBranch:          "main",
+		Message:               "Add feature",
+	})
+	if err != nil || created.ID != 7 {
+		t.Fatalf("CreatePR failed: pr=%+v err=%v", created, err)
+	}
+
+	prs, err := c.ListPRs(ctx, "alice", "notes")
+	if err != nil || len(prs) != 1 || prs[0].ID != 7 {
+		t.Fatalf("ListPRs failed: prs=%+v err=%v", prs, err)
+	}
+
+	shown, err := c.GetPR(ctx, 7)
+	if err != nil || shown.Summary != "Merged summary" {
+		t.Fatalf("GetPR failed: pr=%+v err=%v", shown, err)
+	}
+
+	m1, err := c.MergePR(ctx, 7, "")
+	if err != nil || m1.Mode != "fast-forward" {
+		t.Fatalf("MergePR (no adopt) failed: %+v err=%v", m1, err)
+	}
+	m2, err := c.MergePR(ctx, 7, "theirs")
+	if err != nil || m2.Mode != "adopt" {
+		t.Fatalf("MergePR (adopt) failed: %+v err=%v", m2, err)
+	}
+	if len(mergeBodies) != 2 || mergeBodies[0]["adopt"] != nil || mergeBodies[1]["adopt"] != "theirs" {
+		t.Fatalf("unexpected merge payloads: %+v", mergeBodies)
+	}
+
+	// Test FetchPR against a local bare remote containing refs/pr/7.
+	tmp := t.TempDir()
+	bareDir := filepath.Join(tmp, "remote.git")
+	workDir := filepath.Join(tmp, "work")
+	if _, err := infra.RunGitWithEnv(ctx, tmp, nil, "init", "--bare", bareDir); err != nil {
+		t.Fatalf("git init --bare: %v", err)
+	}
+	if _, err := infra.RunGitWithEnv(ctx, tmp, nil, "clone", bareDir, workDir); err != nil {
+		t.Fatalf("git clone: %v", err)
+	}
+	if _, err := infra.RunGitWithEnv(ctx, workDir, nil, "config", "user.name", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := infra.RunGitWithEnv(ctx, workDir, nil, "config", "user.email", "alice@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "note.txt"), []byte("hello pr\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := infra.RunGitWithEnv(ctx, workDir, nil, "add", "note.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := infra.RunGitWithEnv(ctx, workDir, nil, "commit", "-m", "pr commit"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := infra.RunGitWithEnv(ctx, workDir, nil, "push", "origin", "HEAD:refs/pr/7"); err != nil {
+		t.Fatalf("push refs/pr/7: %v", err)
+	}
+
+	fetched, err := c.FetchPR(ctx, workDir, "origin", 7)
+	if err != nil || fetched.ID != 7 {
+		t.Fatalf("FetchPR failed: pr=%+v err=%v", fetched, err)
+	}
+	out, err := infra.RunGitWithEnv(ctx, workDir, nil, "rev-parse", "--verify", "refs/agit-pr/7")
+	if err != nil || len(strings.TrimSpace(out.Stdout)) != 40 {
+		t.Fatalf("expected local ref refs/agit-pr/7 after FetchPR, got out=%+v err=%v", out, err)
+	}
+}
+
+func TestCollaborationAndOrgEndpoints(t *testing.T) {
+	ctx := context.Background()
+	var gotDeleteHeader string
+
+	c, _ := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/agents/alice/notes/collaborators":
+			_ = json.NewEncoder(w).Encode([]Collaborator{
+				{Username: "bob", Role: "write"},
+			})
+		case r.Method == http.MethodPut && r.URL.Path == "/api/agents/alice/notes/collaborators/carol":
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["role"] != "read" || body["expected_agent_id"] != "agent-1" {
+				t.Errorf("unexpected add collaborator payload: %+v", body)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/agents/alice/notes/collaborators/carol":
+			gotDeleteHeader = r.Header.Get(ExpectedAgentIDHeader)
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/agents/alice/notes/invitations":
+			var req RepoInviteRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if req.Role != "write" || req.ExpectedAgentID != "agent-1" || req.SessionID != "sess-9" {
+				t.Errorf("unexpected invite repo payload: %+v", req)
+			}
+			_ = json.NewEncoder(w).Encode(CreatedInvitation{
+				Invitation: RepositoryInvitation{ID: "inv-1", Role: "write", CreatedBy: "alice"},
+				Token:      "inv-secret-tok",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/orgs/acme":
+			canCreate := true
+			_ = json.NewEncoder(w).Encode(OrgView{
+				Name:                         "acme",
+				Role:                         "owner",
+				CanCreatePrivateRepositories: &canCreate,
+				BasePermission:               "read",
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/orgs/acme/invitations":
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["username"] != "dave" || body["role"] != "member" {
+				t.Errorf("unexpected org invite payload: %+v", body)
+			}
+			_ = json.NewEncoder(w).Encode(OrgInvitationResult{
+				Invitation: OrgInvitation{
+					Org:       "acme",
+					Username:  "dave",
+					Role:      "member",
+					ExpiresAt: "2099-01-01T00:00:00Z",
+				},
+				Created: true,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/orgs/redirect-org/invitations":
+			http.Redirect(w, r, "/other", http.StatusTemporaryRedirect)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/orgs/acme/teams":
+			_ = json.NewEncoder(w).Encode([]TeamView{
+				{Name: "core", Members: []TeamMember{{Username: "alice"}, {Username: "bob"}}},
+			})
+		case r.Method == http.MethodPut && r.URL.Path == "/api/orgs/acme/teams/core/agents/notes":
+			_ = json.NewEncoder(w).Encode(map[string]any{"granted": true})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/agents/alice/notes/sessions/authors":
+			_ = json.NewEncoder(w).Encode(SessionAuthors{
+				Authors:      []SessionAuthor{{Username: "alice", Count: 3}},
+				Unattributed: 1,
+				Truncated:    false,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/agents/alice/notes/clone":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["name"] != "notes-copy" || body["expected_source_agent_id"] != "agent-1" {
+				t.Errorf("unexpected clone payload: %+v", body)
+			}
+			_ = json.NewEncoder(w).Encode(RepoInfo{
+				AgentID:    "agent-2",
+				ForkedFrom: "agent-1",
+				Owner:      "bob",
+				Name:       "notes-copy",
+				PushURL:    "https://hub.example/bob/notes-copy.git",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}, "collab-tok")
+
+	collabs, err := c.ListCollaborators(ctx, "alice", "notes")
+	if err != nil || len(collabs) != 1 || collabs[0].Username != "bob" {
+		t.Fatalf("ListCollaborators failed: %+v err=%v", collabs, err)
+	}
+	if err := c.AddCollaborator(ctx, "alice", "notes", "carol", "read", "agent-1"); err != nil {
+		t.Fatalf("AddCollaborator failed: %v", err)
+	}
+	if err := c.RemoveCollaborator(ctx, "alice", "notes", "carol", "agent-1"); err != nil {
+		t.Fatalf("RemoveCollaborator failed: %v", err)
+	}
+	if gotDeleteHeader != "agent-1" {
+		t.Fatalf("expected %s=agent-1, got %q", ExpectedAgentIDHeader, gotDeleteHeader)
+	}
+
+	inv, err := c.InviteRepo(ctx, "alice", "notes", RepoInviteRequest{
+		Role:            "write",
+		ExpectedAgentID: "agent-1",
+		SessionID:       "sess-9",
+	})
+	if err != nil || inv.Token != "inv-secret-tok" {
+		t.Fatalf("InviteRepo failed: %+v err=%v", inv, err)
+	}
+
+	org, err := c.GetOrg(ctx, "acme")
+	if err != nil || org.Role != "owner" || org.BasePermission != "read" {
+		t.Fatalf("GetOrg failed: %+v err=%v", org, err)
+	}
+
+	orgInv, err := c.InviteOrg(ctx, "acme", "dave")
+	if err != nil || !orgInv.Created || orgInv.Invitation.Username != "dave" {
+		t.Fatalf("InviteOrg failed: %+v err=%v", orgInv, err)
+	}
+	if _, err := c.InviteOrg(ctx, "redirect-org", "dave"); err == nil {
+		t.Fatal("expected InviteOrg to reject HTTP redirect")
+	}
+
+	teams, err := c.ListOrgTeams(ctx, "acme")
+	if err != nil || len(teams) != 1 || len(teams[0].Members) != 2 {
+		t.Fatalf("ListOrgTeams failed: %+v err=%v", teams, err)
+	}
+	if raw, err := c.GrantOrgTeam(ctx, "acme", "core", "notes"); err != nil || !strings.Contains(string(raw), "true") {
+		t.Fatalf("GrantOrgTeam failed: raw=%s err=%v", string(raw), err)
+	}
+	authors, err := c.GetSessionAuthors(ctx, "alice", "notes")
+	if err != nil || len(authors.Authors) != 1 || authors.Unattributed != 1 {
+		t.Fatalf("GetSessionAuthors failed: %+v err=%v", authors, err)
+	}
+	cloned, err := c.CloneRepoOnHub(ctx, "alice", "notes", "notes-copy", "agent-1")
+	if err != nil || cloned.ID != "agent-2" || cloned.ForkedFrom != "agent-1" {
+		t.Fatalf("CloneRepoOnHub failed: %+v err=%v", cloned, err)
+	}
+}
+
+func TestSharingListAndRevoke(t *testing.T) {
+	ctx := context.Background()
+	revoked := false
+	c, _ := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/shares":
+			_ = json.NewEncoder(w).Encode([]ShareInfo{
+				{Slug: "abc123", URL: "https://hub.example/s/abc123"},
+			})
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/shares/abc123":
+			revoked = true
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}, "share-tok")
+
+	shares, err := c.ListShares(ctx)
+	if err != nil || len(shares) != 1 || shares[0].Slug != "abc123" {
+		t.Fatalf("ListShares failed: %+v err=%v", shares, err)
+	}
+	if err := c.RevokeShare(ctx, "abc123"); err != nil || !revoked {
+		t.Fatalf("RevokeShare failed: revoked=%v err=%v", revoked, err)
+	}
+}
+
+func TestPrivacyVaultKeysGrantsAndPublication(t *testing.T) {
+	ctx := context.Background()
+	agentID := "00000000-0000-0000-0000-000000000001"
+	sessionID := "agit-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	commitID := strings.Repeat("b", 40)
+	envDigest := "sha256:" + strings.Repeat("c", 64)
+
+	var seenProofHeader string
+	var seenGrantOps []string
+
+	c, _ := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/agents/team/notes/sessions/"+sessionID+"/privacy-config":
+			if r.Header.Get(ExpectedAgentIDHeader) != agentID {
+				t.Errorf("missing expected agent id header on GetPrivacyVault")
+			}
+			_ = json.NewEncoder(w).Encode(SessionPrivacyResponse{
+				Config: SessionPrivacyConfig{
+					RepositoryID: agentID,
+					SessionID:    sessionID,
+					Revision:     1,
+					Privacy:      SessionPrivacy{Scheme: "session_owner_v2"},
+				},
+				OwnerKey: &AccountSessionKey{
+					AccountID:          "acc-1",
+					KeyVersion:         1,
+					PublicKeyAlgorithm: "x25519",
+					PublicKey:          "base64-pubkey",
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/agents/team/notes/sessions/"+sessionID+"/privacy-config":
+			seenProofHeader = r.Header.Get(CarriedRecordsProofHeader)
+			_ = json.NewEncoder(w).Encode(SessionPrivacyResponse{
+				Config: SessionPrivacyConfig{
+					RepositoryID: agentID,
+					SessionID:    sessionID,
+					Revision:     2,
+					Privacy:      SessionPrivacy{Scheme: "session_owner_v2"},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/me/session-key/ensure":
+			_ = json.NewEncoder(w).Encode(SessionKeyReadiness{
+				Ready: true,
+				Key: AccountSessionKey{
+					AccountID:          "acc-1",
+					KeyVersion:         2,
+					PublicKeyAlgorithm: "x25519",
+					PublicKey:          "base64-pubkey-v2",
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/agents/team/notes/sessions/"+sessionID+"/original-key":
+			_ = json.NewEncoder(w).Encode(ContentKeyResponse{
+				Snapshot: AcceptedSnapshot{
+					Binding: SessionBinding{
+						RepositoryID: agentID,
+						SessionID:    sessionID,
+						OwnerKey:     OwnerKeyBinding{AccountID: "acc-1", KeyVersion: 2},
+					},
+					PublishedCommit: commitID,
+					EnvelopeDigest:  envDigest,
+				},
+				WrappedKey: "wrapped-key-b64",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/agents/team/notes/sessions/"+sessionID+"/original-grants":
+			if r.URL.Query().Get("scope") != "session" || r.URL.Query().Get("expected_policy_revision") != "1" {
+				t.Errorf("unexpected original-grants query: %s", r.URL.RawQuery)
+			}
+			_ = json.NewEncoder(w).Encode(GrantState{
+				Target:         GrantTarget{Scope: "session", AgentID: agentID, SessionID: sessionID},
+				PolicyRevision: 1,
+				GrantRevision:  1,
+				Readers:        []OriginalReader{{AccountID: "bob", Username: "bob", CurrentMember: true, CanRead: true}},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/agents/team/notes/sessions/"+sessionID+"/original-grants/preview":
+			_ = json.NewEncoder(w).Encode(GrantPreview{
+				ID:             "prev-1",
+				Target:         GrantTarget{Scope: "session", AgentID: agentID, SessionID: sessionID},
+				PolicyRevision: 1,
+				GrantRevision:  1,
+				Members:        []GrantMember{{AccountID: "bob", Username: "bob"}},
+				ExpiresAt:      "2099-01-01T00:00:00Z",
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/agents/team/notes/sessions/"+sessionID+"/original-grants":
+			var mut GrantMutation
+			_ = json.NewDecoder(r.Body).Decode(&mut)
+			seenGrantOps = append(seenGrantOps, mut.Action.Operation)
+			_ = json.NewEncoder(w).Encode(GrantResult{
+				Target:         mut.Target,
+				PolicyRevision: mut.ExpectedPolicyRevision,
+				GrantRevision:  mut.ExpectedGrantRevision + 1,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/agents/team/notes/sessions/"+sessionID+"/original-grant-policy":
+			_ = json.NewEncoder(w).Encode(SessionGrantPolicy{
+				AgentID:        agentID,
+				SessionID:      sessionID,
+				GrantScope:     "session",
+				PolicyRevision: 1,
+				GrantRevision:  2,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/agents/team/notes/sessions/"+sessionID+"/original-grant-policy":
+			_ = json.NewEncoder(w).Encode(GrantPolicyResult{
+				Policy: SessionGrantPolicy{
+					AgentID:        agentID,
+					SessionID:      sessionID,
+					GrantScope:     "commit",
+					PolicyRevision: 2,
+					GrantRevision:  3,
+				},
+				ConvertedRecipients: 1,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/agents/team/notes/sessions/"+sessionID+"/privacy":
+			if r.URL.Query().Get("ref") != commitID {
+				t.Errorf("unexpected ref query: %s", r.URL.RawQuery)
+			}
+			_ = json.NewEncoder(w).Encode(PublicationStatus{
+				AgentID:        agentID,
+				SessionID:      sessionID,
+				Commit:         commitID,
+				Scheme:         "session_owner_v2",
+				OriginalStatus: "saved_encrypted",
+				DisplayStatus:  "ready",
+			})
+		case r.Method == http.MethodPut && r.URL.Path == "/api/agents/team/notes/privacy/strategy":
+			_ = json.NewEncoder(w).Encode(PrivacyStrategyResponse{
+				AgentID:                  agentID,
+				PolicyVersion:            1,
+				PolicyDigest:             "sha256:pol",
+				PublicationFormatVersion: 2,
+				MandatoryPolicyDigest:    "sha256:mand",
+				MandatoryPolicy: MandatoryPolicy{
+					Version:                  1,
+					Source:                   "repository",
+					RequireSessionConfig:     true,
+					PublicationFormatVersion: 2,
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/agents/team/notes/privacy/publication/preview":
+			_ = json.NewEncoder(w).Encode(PublicationPreviewResponse{
+				PreviewID:             "pub-prev-1",
+				SnapshotDigest:        "sha256:snap",
+				PolicyDigest:          "sha256:pol",
+				ReceiverScope:         "sessions:private:" + agentID,
+				EnvelopeFormatVersion: 2,
+				ExpectedRefsDigest:    "sha256:before",
+				TargetRefsDigest:      "sha256:after",
+				MandatoryPolicyDigest: "sha256:mand",
+				ExpiresAt:             "2099-01-01T00:00:00Z",
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/agents/team/notes/privacy/publication/confirm":
+			var req PublicationConfirmRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if req.PreviewID != "pub-prev-1" {
+				t.Errorf("unexpected preview_id: %q", req.PreviewID)
+			}
+			_ = json.NewEncoder(w).Encode(PublicationConfirmResponse{
+				PreviewID:             req.PreviewID,
+				SnapshotDigest:        req.SnapshotDigest,
+				PolicyDigest:          req.PolicyDigest,
+				ReceiverScope:         req.ReceiverScope,
+				EnvelopeFormatVersion: req.EnvelopeFormatVersion,
+				ExpectedRefsDigest:    req.ExpectedRefsDigest,
+				TargetRefsDigest:      req.TargetRefsDigest,
+				MandatoryPolicyDigest: "sha256:mand",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}, "priv-tok")
+
+	vault, err := c.GetPrivacyVault(ctx, "team", "notes", sessionID, agentID)
+	if err != nil || vault.OwnerKey == nil || vault.OwnerKey.PublicKey != "base64-pubkey" {
+		t.Fatalf("GetPrivacyVault failed: %+v err=%v", vault, err)
+	}
+	reg, err := c.RegisterPrivacyVault(ctx, "team", "notes", sessionID, agentID, SessionPrivacy{Scheme: "session_owner_v2"}, true)
+	if err != nil || reg.Config.Revision != 2 || seenProofHeader != CarriedRecordsProof {
+		t.Fatalf("RegisterPrivacyVault failed: reg=%+v header=%q err=%v", reg, seenProofHeader, err)
+	}
+	keys, err := c.ExchangeKeys(ctx, "acc-1")
+	if err != nil || !keys.Ready || keys.Key.KeyVersion != 2 {
+		t.Fatalf("ExchangeKeys failed: %+v err=%v", keys, err)
+	}
+	origKey, err := c.GetSessionOriginalKey(ctx, "team", "notes", agentID, AcceptedSnapshot{
+		Binding: SessionBinding{
+			RepositoryID: agentID,
+			SessionID:    sessionID,
+			OwnerKey:     OwnerKeyBinding{AccountID: "acc-1", KeyVersion: 2},
+		},
+		PublishedCommit: commitID,
+		EnvelopeDigest:  envDigest,
+	})
+	if err != nil || origKey.WrappedKey != "wrapped-key-b64" {
+		t.Fatalf("GetSessionOriginalKey failed: %+v err=%v", origKey, err)
+	}
+
+	target := GrantTarget{Scope: "session", AgentID: agentID, SessionID: sessionID}
+	state, err := c.GetOriginalGrants(ctx, "team", "notes", agentID, target, 1)
+	if err != nil || len(state.Readers) != 1 || !state.Readers[0].CanRead {
+		t.Fatalf("GetOriginalGrants failed: %+v err=%v", state, err)
+	}
+	preview, err := c.PreviewOriginalGrants(ctx, "team", "notes", agentID, target, 1)
+	if err != nil || preview.ID != "prev-1" {
+		t.Fatalf("PreviewOriginalGrants failed: %+v err=%v", preview, err)
+	}
+	granted, err := c.GrantAccess(ctx, "team", "notes", agentID, GrantMutation{
+		Target:                 target,
+		ExpectedPolicyRevision: 1,
+		ExpectedGrantRevision:  1,
+		IdempotencyKey:         "idem-grant-1",
+		Action:                 GrantOperation{Operation: "grant", PreviewID: preview.ID},
+	})
+	if err != nil || granted.GrantRevision != 2 {
+		t.Fatalf("GrantAccess failed: %+v err=%v", granted, err)
+	}
+	revoked, err := c.RevokeAccess(ctx, "team", "notes", agentID, target, 1, 2, "bob", "idem-revoke-1")
+	if err != nil || revoked.GrantRevision != 3 {
+		t.Fatalf("RevokeAccess failed: %+v err=%v", revoked, err)
+	}
+	if len(seenGrantOps) != 2 || seenGrantOps[0] != "grant" || seenGrantOps[1] != "revoke" {
+		t.Fatalf("unexpected grant operations: %+v", seenGrantOps)
+	}
+
+	pol, err := c.GetOriginalGrantPolicy(ctx, "team", "notes", sessionID, agentID)
+	if err != nil || pol.GrantScope != "session" {
+		t.Fatalf("GetOriginalGrantPolicy failed: %+v err=%v", pol, err)
+	}
+	polRes, err := c.ChangeOriginalGrantPolicy(ctx, "team", "notes", agentID, GrantPolicyMutation{
+		Target:                 target,
+		GrantScope:             "commit",
+		ExpectedPolicyRevision: 1,
+		ExpectedGrantRevision:  2,
+		IdempotencyKey:         "idem-pol-1",
+	})
+	if err != nil || polRes.Policy.GrantScope != "commit" || polRes.ConvertedRecipients != 1 {
+		t.Fatalf("ChangeOriginalGrantPolicy failed: %+v err=%v", polRes, err)
+	}
+
+	pubStatus, err := c.GetPublicationStatus(ctx, "team", "notes", sessionID, commitID, agentID)
+	if err != nil || pubStatus.DisplayStatus != "ready" {
+		t.Fatalf("GetPublicationStatus failed: %+v err=%v", pubStatus, err)
+	}
+
+	strat, err := c.SetPrivacyStrategy(ctx, "team", "notes", PrivacyStrategyRequest{
+		ExpectedRepositoryID:     agentID,
+		PolicyVersion:            1,
+		PolicyDigest:             "sha256:pol",
+		PublicationFormatVersion: 2,
+	})
+	if err != nil || strat.MandatoryPolicyDigest != "sha256:mand" {
+		t.Fatalf("SetPrivacyStrategy failed: %+v err=%v", strat, err)
+	}
+
+	pubPrev, err := c.PreviewPublication(ctx, "team", "notes", PublicationPreviewRequest{
+		SnapshotDigest:        "sha256:snap",
+		PolicyDigest:          "sha256:pol",
+		ReceiverScope:         "sessions:private:" + agentID,
+		EnvelopeFormatVersion: 2,
+		ExpectedRefsDigest:    "sha256:before",
+		TargetRefsDigest:      "sha256:after",
+		PlannedRefs:           []string{"refs/heads/main"},
+	})
+	if err != nil || pubPrev.PreviewID != "pub-prev-1" {
+		t.Fatalf("PreviewPublication failed: %+v err=%v", pubPrev, err)
+	}
+
+	pubConf, err := c.ConfirmPublication(ctx, "team", "notes", PublicationConfirmRequest{
+		PreviewID:             pubPrev.PreviewID,
+		SnapshotDigest:        pubPrev.SnapshotDigest,
+		PolicyDigest:          pubPrev.PolicyDigest,
+		ReceiverScope:         pubPrev.ReceiverScope,
+		EnvelopeFormatVersion: pubPrev.EnvelopeFormatVersion,
+		ExpectedRefsDigest:    pubPrev.ExpectedRefsDigest,
+		TargetRefsDigest:      pubPrev.TargetRefsDigest,
+	})
+	if err != nil || pubConf.PreviewID != "pub-prev-1" {
+		t.Fatalf("ConfirmPublication failed: %+v err=%v", pubConf, err)
+	}
+}
+
+func TestVisibilityTwoStepAndExpected(t *testing.T) {
+	ctx := context.Background()
+	c, _ := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/agents/alice/notes":
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["visibility"] != "private" || body["expected_agent_id"] != "agent-1" {
+				t.Errorf("unexpected SetVisibilityExpected payload: %+v", body)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"visibility": "private"})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/agents/alice/notes/visibility/public/prepare":
+			_ = json.NewEncoder(w).Encode(PreparePublicResponse{
+				IntentID:           "intent-42",
+				ExpiresAt:          "2099-01-01T00:00:00Z",
+				ConfirmationPhrase: "make alice/notes public",
+				Snapshot:           PublicationSnapshot{RefsDigest: "sha256:r", RulesetDigest: "sha256:rs"},
+				Findings:           PublicationFindings{SuspectedSecrets: 0, Complete: true},
+				Warning:            "Repository will become public.",
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/agents/alice/notes/visibility/public/confirm":
+			var req ConfirmPublicVisibilityRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if req.IntentID != "intent-42" || req.Confirmation != "make alice/notes public" || req.ExpectedAgentID != "agent-1" {
+				t.Errorf("unexpected confirm payload: %+v", req)
+			}
+			_ = json.NewEncoder(w).Encode(RepoInfo{
+				AgentID:    "agent-1",
+				Owner:      "alice",
+				Name:       "notes",
+				Visibility: "public",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}, "vis-tok")
+
+	if err := c.SetVisibilityExpected(ctx, "alice", "notes", "private", "agent-1"); err != nil {
+		t.Fatalf("SetVisibilityExpected failed: %v", err)
+	}
+	prep, err := c.PreparePublicVisibility(ctx, "alice", "notes", "agent-1")
+	if err != nil || prep.IntentID != "intent-42" {
+		t.Fatalf("PreparePublicVisibility failed: %+v err=%v", prep, err)
+	}
+	confirmed, err := c.ConfirmPublicVisibility(ctx, "alice", "notes", ConfirmPublicVisibilityRequest{
+		IntentID:             prep.IntentID,
+		Confirmation:         prep.ConfirmationPhrase,
+		AcceptSecretFindings: false,
+		ExpectedAgentID:      "agent-1",
+	})
+	if err != nil || confirmed.Visibility != "public" || confirmed.ID != "agent-1" {
+		t.Fatalf("ConfirmPublicVisibility failed: %+v err=%v", confirmed, err)
+	}
+}
+
+func TestSearchActivityReportsConfigAndSecretAllowances(t *testing.T) {
+	ctx := context.Background()
+	var gotActivitySchema string
+
+	c, _ := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/search/agents":
+			q := r.URL.Query()
+			if q.Get("q") != "auth" || q.Get("scope") != "org:acme" || q.Get("page") != "2" || q.Get("per") != "10" || q.Get("author") != "alice" {
+				t.Errorf("unexpected search query: %s", r.URL.RawQuery)
+			}
+			_ = json.NewEncoder(w).Encode(SearchPage[AgentHit]{
+				AppliedScope:   "org:acme",
+				Kind:           "agents",
+				AppliedFilters: SearchFilters{Author: "alice"},
+				Total:          1,
+				Page:           2,
+				Per:            10,
+				Items:          []AgentHit{{Owner: "acme", Name: "auth-bot", Slug: "acme/auth-bot", Visibility: "private"}},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/search/counts":
+			_ = json.NewEncoder(w).Encode(SearchCounts{Sessions: 4, Agents: 2, PRs: 1, People: 3})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/agents/alice/notes/activity":
+			gotActivitySchema = r.Header.Get(ActivitySchemaHeader)
+			q := r.URL.Query()
+			if q.Get("author") != "alice" || q.Get("assistant") != "last" || q.Get("limit") != "25" {
+				t.Errorf("unexpected activity query: %s", r.URL.RawQuery)
+			}
+			_ = json.NewEncoder(w).Encode(ActivityPage{
+				SchemaVersion: 4,
+				Repo:          "alice/notes",
+				AppliedFilters: ActivitySelection{
+					Author: "alice",
+					Since:  "2026-01-01",
+					Before: "2026-02-01",
+				},
+				Contributions: []ActivityContribution{
+					{
+						Session:   "s1",
+						Commit:    strings.Repeat("d", 40),
+						SavedAt:   "2026-01-15T00:00:00Z",
+						TimeBasis: "committed_at",
+						Messages:  []ActivityMessage{{Role: "user", Line: 1, SentAt: "2026-01-15T00:00:00Z", SentBasis: "recorded", Text: "hi"}},
+					},
+				},
+				HasMore:    true,
+				NextCursor: "cur-2",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/orgs/acme/activity/months/2026-01":
+			_ = json.NewEncoder(w).Encode(map[string]any{"month": "2026-01", "status": "ready"})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/orgs/acme/activity/months/2025-01":
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "not found"})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/orgs/acme/activity/months/2026-01":
+			_ = json.NewEncoder(w).Encode(map[string]any{"month": "2026-01", "rebuilt": true})
+		case r.Method == http.MethodPut && r.URL.Path == "/api/orgs/acme/activity/months/2026-01/sections/repo-1/author":
+			_ = json.NewEncoder(w).Encode(map[string]any{"saved": true})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/agents/for-repo":
+			if r.URL.Query().Get("origin") != "github.com/acme/app" {
+				t.Errorf("unexpected origin query: %s", r.URL.RawQuery)
+			}
+			_ = json.NewEncoder(w).Encode([]RepoInfo{{AgentID: "a1", Owner: "acme", Name: "app-agent"}})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/agents/alice/notes/secret-allowances":
+			if r.URL.Query().Get("expected_agent_id") != "agent-1" {
+				t.Errorf("unexpected expected_agent_id: %s", r.URL.RawQuery)
+			}
+			_ = json.NewEncoder(w).Encode(SecretPolicySnapshot{
+				Version:             1,
+				AgentID:             "agent-1",
+				Revision:            3,
+				ValueIdentityScheme: SecretValueIdentityScheme,
+				Decisions: []SecretPolicyDecision{
+					{ID: "dec-1", ValueIdentity: "sha256-v1:" + strings.Repeat("e", 64), State: "active", Revision: 3},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/agents/alice/notes/secret-allowances":
+			var ch SecretPolicyChange
+			_ = json.NewDecoder(r.Body).Decode(&ch)
+			if ch.Action != "allow" || ch.ExpectedAgentID != "agent-1" {
+				t.Errorf("unexpected secret allowance change: %+v", ch)
+			}
+			_ = json.NewEncoder(w).Encode(SecretPolicyChangeResponse{
+				Version:  1,
+				AgentID:  "agent-1",
+				Revision: 4,
+				Decision: SecretPolicyDecision{ID: "dec-2", ValueIdentity: ch.ValueIdentity, State: "active", Revision: 4, Reason: ch.Reason},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/hub/config":
+			_ = json.NewEncoder(w).Encode(HubConfig{
+				Limits: &PublishedLimits{
+					Push: &PushLimits{MaxNewCommits: 1024, MaxRequestBytes: 64 * 1024 * 1024},
+				},
+				Capabilities: &PublishedCapabilities{
+					GitFetchScope:          []uint32{1},
+					PublicationPlannedRefs: true,
+					CarriedRecordsProof:    []string{"v1"},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/cli/version":
+			_ = json.NewEncoder(w).Encode(CLIVersion{Version: "1.2.3", Tag: "v1.2.3", Commit: "deadbeef"})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/health":
+			_ = json.NewEncoder(w).Encode(HealthInfo{Status: "ok", Version: "2.0.0"})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/auth/login":
+			_ = json.NewEncoder(w).Encode(LoginResponse{Username: "alice", AccessToken: "at-login", RefreshToken: "rt-login"})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/auth/logout":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		default:
+			http.NotFound(w, r)
+		}
+	}, "misc-tok")
+
+	rawPage, err := c.SearchHub(ctx, SearchHubRequest{
+		Kind:    "agents",
+		Query:   "auth",
+		Scope:   "org:acme",
+		Page:    2,
+		Per:     10,
+		Filters: SearchFilters{Author: "Alice"},
+	})
+	if err != nil || rawPage.Total != 1 || len(rawPage.Items) != 1 {
+		t.Fatalf("SearchHub failed: %+v err=%v", rawPage, err)
+	}
+	typedPage, err := SearchPageTyped[AgentHit](ctx, c, SearchHubRequest{
+		Kind:    "agents",
+		Query:   "auth",
+		Scope:   "org:acme",
+		Page:    2,
+		Per:     10,
+		Filters: SearchFilters{Author: "Alice"},
+	})
+	if err != nil || len(typedPage.Items) != 1 || typedPage.Items[0].Slug != "acme/auth-bot" {
+		t.Fatalf("SearchPageTyped failed: %+v err=%v", typedPage, err)
+	}
+	counts, err := c.SearchCounts(ctx, "auth")
+	if err != nil || counts.Sessions != 4 || counts.PRs != 1 {
+		t.Fatalf("SearchCounts failed: %+v err=%v", counts, err)
+	}
+
+	act, err := c.GetActivity(ctx, "alice", "notes", ActivityQuery{
+		Author:    "Alice",
+		Since:     "2026-01-01",
+		Before:    "2026-02-01",
+		Limit:     25,
+		Assistant: "last",
+	})
+	if err != nil || gotActivitySchema != "4" || !act.HasMore || act.NextCursor != "cur-2" {
+		t.Fatalf("GetActivity failed: schema=%q page=%+v err=%v", gotActivitySchema, act, err)
+	}
+
+	monthRaw, err := c.GetMonthReport(ctx, "acme", "2026-01")
+	if err != nil || !strings.Contains(string(monthRaw), "ready") {
+		t.Fatalf("GetMonthReport failed: raw=%s err=%v", string(monthRaw), err)
+	}
+	missingMonth, err := c.GetMonthReport(ctx, "acme", "2025-01")
+	if err != nil || missingMonth != nil {
+		t.Fatalf("expected (nil, nil) for 404 month report, got raw=%s err=%v", string(missingMonth), err)
+	}
+	rebuilt, err := c.BuildMonthReport(ctx, "acme", "2026-01")
+	if err != nil || !strings.Contains(string(rebuilt), "rebuilt") {
+		t.Fatalf("BuildMonthReport failed: raw=%s err=%v", string(rebuilt), err)
+	}
+	authored, err := c.PutMonthAuthored(ctx, "acme", "2026-01", "repo-1", "v1", "Summary text", []string{"s1"})
+	if err != nil || !strings.Contains(string(authored), "saved") {
+		t.Fatalf("PutMonthAuthored failed: raw=%s err=%v", string(authored), err)
+	}
+
+	agents, err := c.GetAgentsForRepo(ctx, "github.com/acme/app")
+	if err != nil || len(agents) != 1 || agents[0].Name != "app-agent" {
+		t.Fatalf("GetAgentsForRepo failed: %+v err=%v", agents, err)
+	}
+
+	snap, err := c.GetSecretAllowances(ctx, "alice", "notes", "agent-1")
+	if err != nil || snap.Revision != 3 || len(snap.Decisions) != 1 {
+		t.Fatalf("GetSecretAllowances failed: %+v err=%v", snap, err)
+	}
+	chResp, err := c.SetSecretAllowances(ctx, "alice", "notes", SecretPolicyChange{
+		ExpectedAgentID:  "agent-1",
+		ExpectedRevision: 3,
+		Action:           "allow",
+		ValueIdentity:    "sha256-v1:" + strings.Repeat("f", 64),
+		Reason:           "test fixture",
+	})
+	if err != nil || chResp.Revision != 4 || chResp.Decision.ID != "dec-2" {
+		t.Fatalf("SetSecretAllowances failed: %+v err=%v", chResp, err)
+	}
+
+	cfg, err := c.GetHubConfig(ctx)
+	if err != nil || cfg.EffectivePushLimits().MaxNewCommits != 1024 || !cfg.Capabilities.PublicationPlannedRefs {
+		t.Fatalf("GetHubConfig failed: %+v err=%v", cfg, err)
+	}
+	ver, err := c.GetCLIVersion(ctx)
+	if err != nil || ver.Version != "1.2.3" || ver.Tag != "v1.2.3" {
+		t.Fatalf("GetCLIVersion failed: %+v err=%v", ver, err)
+	}
+	health, err := c.Health(ctx)
+	if err != nil || health.Status != "ok" {
+		t.Fatalf("Health failed: %+v err=%v", health, err)
+	}
+	loginResp, err := c.Login(ctx, "alice", "pw")
+	if err != nil || loginResp.AccessToken != "at-login" {
+		t.Fatalf("Login failed: %+v err=%v", loginResp, err)
+	}
+	if err := c.Logout(ctx); err != nil {
+		t.Fatalf("Logout failed: %v", err)
+	}
+}
+
+func TestPeerDeviceControlPlane(t *testing.T) {
+	ctx := context.Background()
+	var renewAuthHeader string
+	var revoked bool
+
+	c, _ := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/peer/devices":
+			var req PeerDeviceEnrollment
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			_ = json.NewEncoder(w).Encode(PeerDeviceCredential{
+				Device: PeerDevice{
+					ID:              "dev-1",
+					Owner:           PeerPrincipal{Issuer: "https://hub.example", Subject: "acc-1"},
+					MachineID:       req.MachineID,
+					DisplayName:     req.DisplayName,
+					Certificate:     req.Certificate,
+					CredentialEpoch: 1,
+				},
+				Token: "dev-secret-1",
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/peer/controllers":
+			var req PeerDeviceEnrollment
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			_ = json.NewEncoder(w).Encode(PeerDeviceCredential{
+				Device: PeerDevice{ID: "ctrl-1", MachineID: req.MachineID, DisplayName: req.DisplayName},
+				Token:  "ctrl-secret-1",
+			})
+		case r.Method == http.MethodPut && r.URL.Path == "/api/peer/devices/dev-1/activity":
+			_ = json.NewEncoder(w).Encode(DeviceActivityReportAnswer{
+				NextReportSeconds: 30,
+				Sharing:           true,
+				AcceptsAgentID:    true,
+			})
+		case r.Method == http.MethodPut && r.URL.Path == "/api/peer/controllers/me":
+			renewAuthHeader = r.Header.Get("Authorization")
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/peer/devices":
+			if r.URL.Query().Get("after") != "cursor-1" {
+				t.Errorf("unexpected after cursor: %s", r.URL.RawQuery)
+			}
+			_ = json.NewEncoder(w).Encode(PeerDevicePage{
+				Devices: []PeerDevicePresence{
+					{Device: PeerDevice{ID: "dev-1", DisplayName: "Workstation"}, Online: true},
+				},
+				NextCursor: "cursor-2",
+			})
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/peer/devices/dev-1":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/peer/devices/dev-1":
+			revoked = true
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPut && r.URL.Path == "/api/peer/devices/dev-1/workspace":
+			_ = json.NewEncoder(w).Encode(DeviceWorkspace{ID: "ws-1"})
+		default:
+			http.NotFound(w, r)
+		}
+	}, "acct-tok")
+
+	enroll := PeerDeviceEnrollment{
+		MachineID:   "mach-1",
+		DisplayName: "Workstation",
+		Certificate: PeerCertificate{Algorithm: "ed25519", PublicKey: "pk-1"},
+	}
+	devCred, err := c.RegisterPeerDevice(ctx, enroll)
+	if err != nil || devCred.Device.ID != "dev-1" || devCred.Token != "dev-secret-1" {
+		t.Fatalf("RegisterPeerDevice failed: %+v err=%v", devCred, err)
+	}
+	ctrlCred, err := c.RegisterPeerController(ctx, enroll)
+	if err != nil || ctrlCred.Device.ID != "ctrl-1" {
+		t.Fatalf("RegisterPeerController failed: %+v err=%v", ctrlCred, err)
+	}
+	hb, err := c.HeartbeatPeerDevice(ctx, "dev-1", []ReportedSession{
+		{SessionID: "s1", ProjectID: "proj-1", Runtime: "codex", Status: "running", LastActivityAt: "2026-12-15T00:00:00Z"},
+	})
+	if err != nil || hb.NextReportSeconds != 30 || !hb.Sharing || !hb.AcceptsAgentID {
+		t.Fatalf("HeartbeatPeerDevice failed: %+v err=%v", hb, err)
+	}
+	if err := c.RenewPeerController(ctx, "ctrl-secret-1"); err != nil {
+		t.Fatalf("RenewPeerController failed: %v", err)
+	}
+	if renewAuthHeader != "Bearer ctrl-secret-1" {
+		t.Fatalf("expected controller device token auth header, got %q", renewAuthHeader)
+	}
+	page, err := c.ListPeerDevices(ctx, "cursor-1")
+	if err != nil || len(page.Devices) != 1 || !page.Devices[0].Online || page.NextCursor != "cursor-2" {
+		t.Fatalf("ListPeerDevices failed: %+v err=%v", page, err)
+	}
+	if err := c.RenamePeerDevice(ctx, "dev-1", "New Name"); err != nil {
+		t.Fatalf("RenamePeerDevice failed: %v", err)
+	}
+	ws, err := c.SetDeviceWorkspace(ctx, "dev-1", "default")
+	if err != nil || ws.ID != "ws-1" {
+		t.Fatalf("SetDeviceWorkspace failed: %+v err=%v", ws, err)
+	}
+	if err := c.RevokePeerDevice(ctx, "dev-1"); err != nil || !revoked {
+		t.Fatalf("RevokePeerDevice failed: revoked=%v err=%v", revoked, err)
+	}
+}
+
+func TestLFSBatchUploadDownloadAndPointers(t *testing.T) {
+	ctx := context.Background()
+	payload := []byte("hello pure-go git lfs object payload!")
+	sum := sha256.Sum256(payload)
+	oid := hex.EncodeToString(sum[:])
+	size := int64(len(payload))
+
+	existingPayload := []byte("already-on-server")
+	existingSum := sha256.Sum256(existingPayload)
+	existingOID := hex.EncodeToString(existingSum[:])
+	existingSize := int64(len(existingPayload))
+
+	// Pointer format + parse round-trip.
+	ptrText, err := FormatLFSPointer(oid, size)
+	if err != nil {
+		t.Fatalf("FormatLFSPointer failed: %v", err)
+	}
+	parsedSpec, err := ParseLFSPointer([]byte(ptrText))
+	if err != nil || parsedSpec.OID != oid || parsedSpec.Size != size {
+		t.Fatalf("ParseLFSPointer mismatch: got %+v err=%v", parsedSpec, err)
+	}
+
+	var uploadedBytes []byte
+	var verifyCalled bool
+	var corruptDownload bool
+	var srvURL string
+
+	c, srv := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/alice/notes.git/info/lfs/objects/batch":
+			if r.Header.Get("Accept") != LFSMediaType || r.Header.Get("Content-Type") != LFSMediaType {
+				t.Errorf("unexpected LFS headers: Accept=%q Content-Type=%q", r.Header.Get("Accept"), r.Header.Get("Content-Type"))
+			}
+			if r.Header.Get(ExpectedAgentIDHeader) != "agent-lfs-1" {
+				t.Errorf("missing %s header", ExpectedAgentIDHeader)
+			}
+			var req LFSBatchRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode LFS batch: %v", err)
+			}
+			resp := LFSBatchResponse{Transfer: "basic", HashAlgo: "sha256"}
+			for _, obj := range req.Objects {
+				item := LFSBatchObject{OID: obj.OID, Size: obj.Size}
+				switch req.Operation {
+				case "upload":
+					if obj.OID == oid {
+						item.Actions = map[string]LFSAction{
+							"upload": {
+								Href:   srvURL + "/lfs-store/" + obj.OID,
+								Header: map[string]string{"X-Upload-Token": "up-1"},
+							},
+							"verify": {
+								Href:   srvURL + "/lfs-verify",
+								Header: map[string]string{"X-Verify-Token": "ver-1"},
+							},
+						}
+					}
+				case "download":
+					item.Actions = map[string]LFSAction{
+						"download": {
+							Href:   srvURL + "/lfs-store/" + obj.OID,
+							Header: map[string]string{"X-Download-Token": "dl-1"},
+						},
+					}
+				}
+				resp.Objects = append(resp.Objects, item)
+			}
+			w.Header().Set("Content-Type", LFSMediaType)
+			_ = json.NewEncoder(w).Encode(resp)
+
+		case r.Method == http.MethodPut && r.URL.Path == "/lfs-store/"+oid:
+			if r.Header.Get("X-Upload-Token") != "up-1" {
+				t.Errorf("missing upload action header")
+			}
+			b, _ := io.ReadAll(r.Body)
+			uploadedBytes = b
+			w.WriteHeader(http.StatusOK)
+
+		case r.Method == http.MethodPost && r.URL.Path == "/lfs-verify":
+			if r.Header.Get("X-Verify-Token") != "ver-1" {
+				t.Errorf("missing verify action header")
+			}
+			verifyCalled = true
+			w.WriteHeader(http.StatusOK)
+
+		case r.Method == http.MethodGet && r.URL.Path == "/lfs-store/"+oid:
+			if r.Header.Get("X-Download-Token") != "dl-1" {
+				t.Errorf("missing download action header")
+			}
+			if corruptDownload {
+				bad := append([]byte(nil), uploadedBytes...)
+				bad[0] ^= 0xff
+				_, _ = w.Write(bad)
+				return
+			}
+			_, _ = w.Write(uploadedBytes)
+
+		default:
+			http.NotFound(w, r)
+		}
+	}, "lfs-tok")
+	srvURL = srv.URL
+
+	// 1. MissingLFSUploads identifies only the missing object.
+	missing, err := c.MissingLFSUploads(ctx, "alice", "notes", []LFSObjectSpec{
+		{OID: oid, Size: size},
+		{OID: existingOID, Size: existingSize},
+	}, "agent-lfs-1")
+	if err != nil || len(missing) != 1 || missing[0].OID != oid {
+		t.Fatalf("MissingLFSUploads failed: missing=%+v err=%v", missing, err)
+	}
+
+	// 2. Upload new object (PUT + verify).
+	if err := c.LFSUploadObject(ctx, "alice", "notes", oid, size, bytes.NewReader(payload), "agent-lfs-1"); err != nil {
+		t.Fatalf("LFSUploadObject failed: %v", err)
+	}
+	if !bytes.Equal(uploadedBytes, payload) || !verifyCalled {
+		t.Fatalf("expected payload uploaded and verified, got len=%d verify=%v", len(uploadedBytes), verifyCalled)
+	}
+
+	// 3. Upload already-present object succeeds as no-op.
+	if err := c.LFSUploadObject(ctx, "alice", "notes", existingOID, existingSize, bytes.NewReader(existingPayload), "agent-lfs-1"); err != nil {
+		t.Fatalf("LFSUploadObject (already present) failed: %v", err)
+	}
+
+	// 4. Download object with SHA-256 and size verification.
+	var dst bytes.Buffer
+	n, err := c.LFSDownloadObject(ctx, "alice", "notes", oid, size, &dst, "agent-lfs-1")
+	if err != nil || n != size || !bytes.Equal(dst.Bytes(), payload) {
+		t.Fatalf("LFSDownloadObject failed: n=%d err=%v", n, err)
+	}
+
+	// 5. Corrupted download payload fails digest verification.
+	corruptDownload = true
+	dst.Reset()
+	if _, err := c.LFSDownloadObject(ctx, "alice", "notes", oid, size, &dst, "agent-lfs-1"); err == nil || !strings.Contains(err.Error(), "digest mismatch") {
+		t.Fatalf("expected digest mismatch error, got %v", err)
+	}
 }

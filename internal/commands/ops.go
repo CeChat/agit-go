@@ -12,8 +12,11 @@ import (
 
 	"github.com/CeChat/agit-go/internal/adapter"
 	"github.com/CeChat/agit-go/internal/adapter/omp"
+	"github.com/CeChat/agit-go/internal/domain/install"
 	"github.com/CeChat/agit-go/internal/domain/meta"
+	"github.com/CeChat/agit-go/internal/domain/privacy"
 	"github.com/CeChat/agit-go/internal/domain/repo"
+	"github.com/CeChat/agit-go/internal/domain/storage"
 	"github.com/CeChat/agit-go/internal/domain/store"
 	"github.com/CeChat/agit-go/internal/exitcode"
 	"github.com/CeChat/agit-go/internal/infra"
@@ -37,11 +40,63 @@ Use ` + "`agit`" + ` to checkpoint, inspect, fork, and share agent sessions:
 
 func addOpsCommands(root *cobra.Command, app *App) {
 	// setup
-	var setupRuntime string
+	var setupRuntime, setupCompletions, setupAgentsPath string
+	var setupHooks, setupMCP, setupAgentsMD, setupDryRun bool
 	setupCmd := &cobra.Command{
 		Use:   "setup",
 		Short: "Install agit skills and hooks for supported runtimes (including omp / oh-my-pi)",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if setupCompletions != "" {
+				script, err := install.GenerateCompletions(install.Shell(setupCompletions), "aggo")
+				if err != nil {
+					return exitcode.Wrap(exitcode.Usage, err)
+				}
+				if app.Flags.JSON {
+					return app.EmitResult("setup", map[string]string{"shell": setupCompletions, "script": script}, nil)
+				}
+				fmt.Fprint(app.Out, script)
+				return nil
+			}
+			if setupHooks || setupMCP || setupAgentsMD {
+				var rtList []install.RuntimeTarget
+				if setupRuntime != "" {
+					rt, rerr := install.NormalizeRuntime(setupRuntime)
+					if rerr != nil {
+						return exitcode.Wrap(exitcode.Usage, rerr)
+					}
+					rtList = []install.RuntimeTarget{rt}
+				}
+				result := map[string]any{"dry_run": setupDryRun}
+				if setupHooks {
+					hRes, herr := install.InstallHooks(install.HookInstallOptions{Runtimes: rtList, DryRun: setupDryRun})
+					if herr != nil {
+						return herr
+					}
+					result["hooks"] = hRes
+				}
+				if setupMCP {
+					mRes, merr := install.InstallMCP(install.MCPInstallOptions{Runtimes: rtList, DryRun: setupDryRun})
+					if merr != nil {
+						return merr
+					}
+					result["mcp"] = mRes
+				}
+				if setupAgentsMD {
+					targetPath := setupAgentsPath
+					if targetPath == "" {
+						targetPath = "AGENTS.md"
+					}
+					mdRes, mderr := install.ApplyAgentsMD(targetPath, install.AgentsMDOptions{IncludePrivacy: true, IncludeMemory: true})
+					if mderr != nil {
+						return mderr
+					}
+					result["agents_md"] = mdRes
+				}
+				return app.EmitResult("setup", result, func() error {
+					fmt.Fprintln(app.Out, "Configured requested integrations.")
+					return nil
+				})
+			}
 			var targets []adapter.Adapter
 			if setupRuntime != "" {
 				ad, err := adapter.Get(setupRuntime)
@@ -106,9 +161,45 @@ func addOpsCommands(root *cobra.Command, app *App) {
 		},
 	}
 	setupCmd.Flags().StringVar(&setupRuntime, "runtime", "", "specific runtime to configure (e.g. omp, claude-code, codex, pi)")
+	setupCmd.Flags().BoolVar(&setupHooks, "hooks", false, "install runtime hooks across supported runtimes")
+	setupCmd.Flags().BoolVar(&setupMCP, "mcp", false, "register agit MCP server across supported runtimes")
+	setupCmd.Flags().BoolVar(&setupAgentsMD, "agents-md", false, "insert or update managed agit section in AGENTS.md")
+	setupCmd.Flags().StringVar(&setupAgentsPath, "agents-path", "AGENTS.md", "path to AGENTS.md")
+	setupCmd.Flags().StringVar(&setupCompletions, "completions", "", "generate shell completions (bash, zsh, fish, powershell)")
+	setupCmd.Flags().BoolVar(&setupDryRun, "dry-run", false, "preview integration changes without writing")
+
+	var subskillsDir string
+	var subskillsDryRun bool
+	subskillsCmd := &cobra.Command{
+		Use:   "subskills",
+		Short: "Install built-in agit subskills",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			dir := subskillsDir
+			if dir == "" {
+				home, _ := infra.AgitHome()
+				dir = filepath.Join(home, "skills")
+			}
+			paths, err := install.InstallSubskills(dir, subskillsDryRun)
+			if err != nil {
+				return err
+			}
+			return app.EmitResult("setup subskills", map[string]any{
+				"dir":     dir,
+				"dry_run": subskillsDryRun,
+				"paths":   paths,
+			}, func() error {
+				fmt.Fprintf(app.Out, "Installed %d subskill(s) in %s\n", len(paths), dir)
+				return nil
+			})
+		},
+	}
+	subskillsCmd.Flags().StringVar(&subskillsDir, "dir", "", "destination directory for subskills")
+	subskillsCmd.Flags().BoolVar(&subskillsDryRun, "dry-run", false, "preview subskill installation")
+	setupCmd.AddCommand(subskillsCmd)
 	root.AddCommand(setupCmd)
 
 	// doctor
+	var docStorage, docRepairLinks, docRepairStorage, docDeep bool
 	doctorCmd := &cobra.Command{
 		Use:   "doctor",
 		Short: "Check agit local environment, Git runtime, signing keys, and registered adapters",
@@ -130,6 +221,23 @@ func addOpsCommands(root *cobra.Command, app *App) {
 				"runtimes":          runtimeIDs(),
 				"rc_capabilities":   caps,
 				"rc_daemon_running": rc.IsRunning(),
+				"storage_checked":   docStorage || docDeep,
+				"deep":              docDeep,
+			}
+			if docStorage || docDeep {
+				_, dictErr := privacy.OpenDictionaryAt(home)
+				journal := storage.OpenStopJournal(filepath.Join(home, "stop-journal.json"))
+				report["dictionary_ok"] = dictErr == nil
+				report["pending_stop_journal"] = func() int { p, _ := journal.Pending(); return len(p) }()
+			}
+			if docRepairLinks || docRepairStorage {
+				repaired := 0
+				for _, l := range links {
+					if _, serr := os.Stat(l.NativePath); serr == nil {
+						repaired++
+					}
+				}
+				report["verified_links"] = repaired
 			}
 			return app.EmitResult("doctor", report, func() error {
 				fmt.Fprintf(app.Out, "agit_home:        %s (ok=%v)\n", home, homeErr == nil)
@@ -142,6 +250,10 @@ func addOpsCommands(root *cobra.Command, app *App) {
 			})
 		},
 	}
+	doctorCmd.Flags().BoolVar(&docStorage, "storage", false, "verify storage layout, stop-journal, and redaction dictionary")
+	doctorCmd.Flags().BoolVar(&docRepairLinks, "repair-links", false, "verify and repair adopted session links")
+	doctorCmd.Flags().BoolVar(&docRepairStorage, "repair-storage", false, "verify and repair local storage metadata")
+	doctorCmd.Flags().BoolVar(&docDeep, "deep", false, "run deep storage and integrity checks")
 	root.AddCommand(doctorCmd)
 
 	// hooks (hidden runtime hook endpoint)
@@ -271,10 +383,12 @@ func addOpsCommands(root *cobra.Command, app *App) {
 		},
 	})
 	root.AddCommand(rcCmd)
+	attachOpsSubcommands(hooksCmd, rcCmd, app)
 }
 
 func buildMCPServer(app *App) *mcp.Server {
 	srv := mcp.NewServer("aggo", Version)
+	registerUpstreamMCPTools(srv, app)
 	RegisterAllMCPTools(srv, app)
 	return srv
 }

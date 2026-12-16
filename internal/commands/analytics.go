@@ -40,6 +40,7 @@ func addAnalyticsOpsCommands(root *cobra.Command, app *App) {
 	addProjectCommand(root, app)
 	addRepairCommand(root, app)
 	addUpgradeCommand(root, app)
+	attachAnalyticsSubcommands(root, app)
 }
 
 func addMonthCommand(root *cobra.Command, app *App) {
@@ -786,7 +787,7 @@ func findMatchingAssetURL(assets []githubReleaseAsset, latestVersion, goos, goar
 }
 
 func addUpgradeCommand(root *cobra.Command, app *App) {
-	var upgradeCheck bool
+	var upgradeCheck, upgradeDryRun, upgradeApply bool
 	upgradeCmd := &cobra.Command{
 		Use:   "upgrade",
 		Short: "Show current aggo version and upgrade instructions",
@@ -799,6 +800,8 @@ func addUpgradeCommand(root *cobra.Command, app *App) {
 				"module":          agitGoModulePath,
 				"repository":      repoURL,
 				"check":           upgradeCheck,
+				"dry_run":         upgradeDryRun,
+				"apply":           upgradeApply,
 				"status":          "instructions",
 				"install_command": installCmd,
 			}
@@ -811,7 +814,7 @@ func addUpgradeCommand(root *cobra.Command, app *App) {
 				checkErr        error
 			)
 
-			if upgradeCheck {
+			if upgradeCheck || upgradeDryRun || upgradeApply {
 				apiURL := strings.TrimSpace(os.Getenv("AGIT_UPGRADE_API_URL"))
 				if apiURL == "" {
 					apiURL = defaultUpgradeAPIURL
@@ -873,5 +876,7 @@ func addUpgradeCommand(root *cobra.Command, app *App) {
 		},
 	}
 	upgradeCmd.Flags().BoolVar(&upgradeCheck, "check", false, "check GitHub Releases for a newer aggo version")
+	upgradeCmd.Flags().BoolVar(&upgradeDryRun, "dry-run", false, "preview upgrade without modifying binary")
+	upgradeCmd.Flags().BoolVar(&upgradeApply, "apply", false, "download and apply the latest GitHub release")
 	root.AddCommand(upgradeCmd)
 }

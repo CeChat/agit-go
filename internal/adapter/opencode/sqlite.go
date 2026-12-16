@@ -36,8 +36,26 @@ type sqliteSessionRow struct {
 // the opencode CLI, materializing each session as an opencode-export-compatible
 // JSON file under <dataDir>/.aggo-cache/<id>.json so downstream file readers
 // work seamlessly.
+// ResolveDBPath returns the OpenCode SQLite database path, honoring OPENCODE_DB
+// (matching upstream Rust opencode/storage.rs). Returns empty string for ":memory:".
+func ResolveDBPath(dataDir string) string {
+	if override := strings.TrimSpace(os.Getenv("OPENCODE_DB")); override != "" {
+		if override == ":memory:" {
+			return ""
+		}
+		if filepath.IsAbs(override) {
+			return override
+		}
+		return filepath.Join(dataDir, override)
+	}
+	return filepath.Join(dataDir, "opencode.db")
+}
+
 func discoverSQLite(dataDir string) ([]adapter.SessionRef, error) {
-	dbPath := filepath.Join(dataDir, "opencode.db")
+	dbPath := ResolveDBPath(dataDir)
+	if dbPath == "" {
+		return nil, nil
+	}
 	info, err := os.Stat(dbPath)
 	if err != nil || info.IsDir() {
 		return nil, nil
@@ -385,11 +403,29 @@ try:
     con.execute("PRAGMA busy_timeout = 5000")
     con.row_factory = sqlite3.Row
     cur = con.cursor()
-    rows = cur.execute(
-        "SELECT id, COALESCE(title, '') AS title, COALESCE(directory, '') AS directory, "
-        "COALESCE(parent_id, '') AS parent_id, COALESCE(time_created, 0) AS time_created, "
-        "COALESCE(time_updated, 0) AS time_updated FROM session ORDER BY time_updated DESC"
-    ).fetchall()
+    tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    has_legacy = "session" in tables
+    has_v2 = "session_v2" in tables
+    if not has_legacy and not has_v2:
+        print("[]")
+        sys.exit(0)
+    def cols_for(tbl):
+        return {r[1] for r in cur.execute(f"PRAGMA table_info({tbl})").fetchall()}
+    def sel(tbl):
+        c = cols_for(tbl)
+        title_expr = "COALESCE(title, '')" if "title" in c else "''"
+        parent_expr = "COALESCE(parent_id, '')" if "parent_id" in c else "''"
+        dir_expr = "COALESCE(directory, '')" if "directory" in c else "''"
+        tc_expr = "COALESCE(time_created, 0)" if "time_created" in c else "0"
+        tu_expr = "COALESCE(time_updated, 0)" if "time_updated" in c else tc_expr
+        return f"SELECT id, {title_expr} AS title, {dir_expr} AS directory, {parent_expr} AS parent_id, {tc_expr} AS time_created, {tu_expr} AS time_updated FROM {tbl}"
+    if has_v2 and has_legacy:
+        sql = f"WITH selected AS ({sel('session_v2')} UNION ALL {sel('session')} WHERE NOT EXISTS (SELECT 1 FROM session_v2 v WHERE v.id = session.id)) SELECT * FROM selected ORDER BY time_updated DESC"
+    elif has_v2:
+        sql = f"{sel('session_v2')} ORDER BY time_updated DESC"
+    else:
+        sql = f"{sel('session')} ORDER BY time_updated DESC"
+    rows = cur.execute(sql).fetchall()
     print(json.dumps([dict(r) for r in rows]))
 finally:
     con.close()
@@ -404,41 +440,113 @@ try:
     con.row_factory = sqlite3.Row
     cur = con.cursor()
     cur.execute("BEGIN DEFERRED")
-    srow = cur.execute(
-    "SELECT id, COALESCE(title, '') AS title, COALESCE(directory, '') AS directory, "
-    "COALESCE(parent_id, '') AS parent_id, COALESCE(version, '') AS version, "
-    "COALESCE(time_created, 0) AS time_created, COALESCE(time_updated, 0) AS time_updated "
-        "FROM session WHERE id = ? LIMIT 1", (sid,)
-    ).fetchone()
+    tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+
+    def fetch_session(tbl):
+        if tbl not in tables:
+            return None
+        cols = {r[1] for r in cur.execute(f"PRAGMA table_info({tbl})").fetchall()}
+        title_expr = "COALESCE(title, '')" if "title" in cols else "''"
+        dir_expr = "COALESCE(directory, '')" if "directory" in cols else "''"
+        parent_expr = "COALESCE(parent_id, '')" if "parent_id" in cols else "''"
+        ver_expr = "COALESCE(version, '')" if "version" in cols else "''"
+        tc_expr = "COALESCE(time_created, 0)" if "time_created" in cols else "0"
+        tu_expr = "COALESCE(time_updated, 0)" if "time_updated" in cols else tc_expr
+        return cur.execute(
+            f"SELECT id, {title_expr} AS title, {dir_expr} AS directory, {parent_expr} AS parent_id, "
+            f"{ver_expr} AS version, {tc_expr} AS time_created, {tu_expr} AS time_updated "
+            f"FROM {tbl} WHERE id = ? LIMIT 1", (sid,)
+        ).fetchone()
+
+    srow = fetch_session("session_v2")
+    source_table = "session_v2"
+    if srow is None:
+        srow = fetch_session("session")
+        source_table = "session"
     if srow is None:
         sys.exit(1)
-    mrows = cur.execute(
-        "SELECT id, time_created, data FROM message WHERE session_id = ? ORDER BY time_created ASC, id ASC",
-        (sid,)
-    ).fetchall()
-    prows = cur.execute(
-        "SELECT id, message_id, time_created, data FROM part WHERE session_id = ? ORDER BY time_created ASC, id ASC",
-        (sid,)
-    ).fetchall()
-    parts_by_msg = {}
-    for pr in prows:
-        try:
-            pdata = json.loads(pr["data"])
-        except Exception:
-            continue
-        if isinstance(pdata, dict):
-            pdata.setdefault("id", pr["id"])
-            parts_by_msg.setdefault(pr["message_id"], []).append(pdata)
+
+    has_projected = "session_message" in tables
+    has_split_parts = "session_part" in tables
+    has_legacy_parts = "message" in tables and "part" in tables
+    use_projected = False
+    if has_projected:
+        if source_table == "session_v2" or not has_legacy_parts:
+            use_projected = True
+        else:
+            ex = cur.execute("SELECT 1 FROM session_message WHERE session_id = ? LIMIT 1", (sid,)).fetchone()
+            use_projected = ex is not None
+
     messages = []
-    for mr in mrows:
-        try:
-            mdata = json.loads(mr["data"])
-        except Exception:
-            mdata = {}
-        if not isinstance(mdata, dict):
-            mdata = {}
-        mdata.setdefault("id", mr["id"])
-        messages.append({"info": mdata, "parts": parts_by_msg.get(mr["id"], [])})
+    if use_projected:
+        mrows = cur.execute(
+            "SELECT id, type, seq, time_created, data FROM session_message WHERE session_id = ? ORDER BY seq ASC, time_created ASC, id ASC",
+            (sid,)
+        ).fetchall()
+        split_parts_by_msg = {}
+        if has_split_parts:
+            sprows = cur.execute(
+                "SELECT message_id, ordinal, type, data FROM session_part WHERE session_id = ? ORDER BY ordinal ASC",
+                (sid,)
+            ).fetchall()
+            for sp in sprows:
+                try:
+                    pdata = json.loads(sp["data"]) if sp["data"] else {}
+                except Exception:
+                    pdata = {}
+                if not isinstance(pdata, dict):
+                    pdata = {}
+                if "type" not in pdata and sp["type"]:
+                    pdata["type"] = sp["type"]
+                split_parts_by_msg.setdefault(sp["message_id"], []).append(pdata)
+        for mr in mrows:
+            mid = mr["id"]
+            try:
+                mdata = json.loads(mr["data"]) if mr["data"] else {}
+            except Exception:
+                mdata = {}
+            if not isinstance(mdata, dict):
+                mdata = {}
+            mdata.setdefault("id", mid)
+            if "role" not in mdata and mr["type"]:
+                mdata["role"] = mr["type"]
+            if "time" not in mdata and mr["time_created"]:
+                mdata["time"] = {"created": mr["time_created"]}
+            parts = list(split_parts_by_msg.get(mid, []))
+            if not parts and isinstance(mdata.get("parts"), list):
+                parts = mdata["parts"]
+            elif not parts and isinstance(mdata.get("content"), str) and mdata["content"]:
+                parts = [{"type": "text", "text": mdata["content"]}]
+            messages.append({"info": mdata, "parts": parts})
+    elif has_legacy_parts:
+        mrows = cur.execute(
+            "SELECT id, time_created, data FROM message WHERE session_id = ? ORDER BY time_created ASC, id ASC",
+            (sid,)
+        ).fetchall()
+        prows = cur.execute(
+            "SELECT id, message_id, time_created, data FROM part WHERE session_id = ? ORDER BY time_created ASC, id ASC",
+            (sid,)
+        ).fetchall()
+        parts_by_msg = {}
+        for pr in prows:
+            try:
+                pdata = json.loads(pr["data"]) if pr["data"] else {}
+            except Exception:
+                continue
+            if isinstance(pdata, dict):
+                pdata.setdefault("id", pr["id"])
+                parts_by_msg.setdefault(pr["message_id"], []).append(pdata)
+        for mr in mrows:
+            mid = mr["id"]
+            try:
+                mdata = json.loads(mr["data"]) if mr["data"] else {}
+            except Exception:
+                mdata = {}
+            if not isinstance(mdata, dict):
+                mdata = {}
+            mdata.setdefault("id", mid)
+            messages.append({"info": mdata, "parts": parts_by_msg.get(mid, [])})
+
     doc = {
         "info": {
             "id": srow["id"],
@@ -450,7 +558,7 @@ try:
         },
         "messages": messages,
     }
-    print(json.dumps(doc, separators=(",", ":")))
+    print(json.dumps(doc))
 finally:
     con.close()
 `
@@ -532,4 +640,111 @@ func numMillisToRFC3339(v any) string {
 		}
 	}
 	return ""
+}
+
+// DiscoverSubagents returns all SQLite sessions whose parent_id equals parentID.
+func (a *Adapter) DiscoverSubagents(parentID string) ([]adapter.SessionRef, error) {
+	if strings.TrimSpace(parentID) == "" {
+		return nil, nil
+	}
+	dataDir, err := DataDir()
+	if err != nil {
+		return nil, err
+	}
+	dbPath := ResolveDBPath(dataDir)
+	if dbPath == "" {
+		return nil, nil
+	}
+	rows, err := querySQLiteSessions(dbPath)
+	if err != nil {
+		return nil, err
+	}
+	var out []adapter.SessionRef
+	for _, row := range rows {
+		if row.ParentID != parentID {
+			continue
+		}
+		updatedAt := ""
+		if t := millisToTime(row.TimeUpdated); !t.IsZero() {
+			updatedAt = t.Format(time.RFC3339)
+		}
+		out = append(out, adapter.SessionRef{
+			ID:        row.ID,
+			Runtime:   RuntimeID,
+			Path:      filepath.Join(dataDir, ".aggo-cache", sanitizeFilenameID(row.ID)+".json"),
+			Cwd:       row.Directory,
+			Title:     row.Title,
+			UpdatedAt: updatedAt,
+		})
+	}
+	return out, nil
+}
+
+// DiscoverRootSessions returns only top-level sessions (empty parent_id) from opencode.db.
+func (a *Adapter) DiscoverRootSessions() ([]adapter.SessionRef, error) {
+	dataDir, err := DataDir()
+	if err != nil {
+		return nil, err
+	}
+	dbPath := ResolveDBPath(dataDir)
+	if dbPath == "" {
+		return nil, nil
+	}
+	rows, err := querySQLiteSessions(dbPath)
+	if err != nil {
+		return nil, err
+	}
+	isChild := make(map[string]bool)
+	for _, row := range rows {
+		if strings.TrimSpace(row.ParentID) != "" {
+			isChild[row.ID] = true
+		}
+	}
+	allRefs, err := a.Discover()
+	if err != nil {
+		return nil, err
+	}
+	roots := make([]adapter.SessionRef, 0, len(allRefs))
+	for _, r := range allRefs {
+		if !isChild[r.ID] {
+			roots = append(roots, r)
+		}
+	}
+	return roots, nil
+}
+
+// ImportCommand returns the CLI argv for importing an OpenCode export JSON file
+// into OpenCode's native store: V2 uses ["opencode", "session", "import", path],
+// while classic builds use ["opencode", "import", path].
+func ImportCommand(exportPath string, v2 bool) []string {
+	if v2 {
+		return []string{"opencode", "session", "import", exportPath}
+	}
+	return []string{"opencode", "import", exportPath}
+}
+
+// ImportIntoNative invokes the opencode CLI to import an export JSON file into
+// OpenCode's native SQLite store, trying V2 (`opencode session import`) first
+// and falling back to classic (`opencode import`).
+func ImportIntoNative(exportPath string, cwd string) error {
+	ocBin, err := exec.LookPath("opencode")
+	if err != nil {
+		return fmt.Errorf("opencode: CLI not found in PATH: %w", err)
+	}
+	for _, args := range [][]string{
+		{"session", "import", exportPath},
+		{"import", exportPath},
+	} {
+		ctx, cancel := context.WithTimeout(context.Background(), sqliteCmdTimeout)
+		cmd := exec.CommandContext(ctx, ocBin, args...)
+		if cwd != "" {
+			cmd.Dir = cwd
+		}
+		err := cmd.Run()
+		cancel()
+		if err == nil {
+			return nil
+		}
+	}
+	return fmt.Errorf("opencode: failed to import %s via opencode CLI", exportPath)
 }

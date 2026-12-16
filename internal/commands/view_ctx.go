@@ -343,6 +343,7 @@ func addViewContextCommands(root *cobra.Command, app *App) {
 		},
 	}
 	fileCmd.Flags().StringVar(&filePathFilter, "path", "", "substring filter for file paths")
+	addFileSubcommands(fileCmd, app)
 	root.AddCommand(fileCmd)
 }
 

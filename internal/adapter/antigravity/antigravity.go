@@ -106,14 +106,39 @@ func (a *CLIAdapter) sessionsDir() (string, error) {
 }
 
 func (a *CLIAdapter) Discover() ([]adapter.SessionRef, error) {
-	dir, err := a.sessionsDir()
-	if err != nil {
-		return nil, err
+	var refs []adapter.SessionRef
+	seen := make(map[string]bool)
+	if root, err := CLIRoot(); err == nil {
+		for _, r := range discoverBrainRoot(root, CLIID, true) {
+			seen[r.ID] = true
+			refs = append(refs, r)
+		}
 	}
-	return discoverDir(dir, CLIID)
+	if dir, err := a.sessionsDir(); err == nil {
+		if legacy, err := discoverDir(dir, CLIID); err == nil {
+			for _, r := range legacy {
+				if !seen[r.ID] {
+					seen[r.ID] = true
+					refs = append(refs, r)
+				}
+			}
+		}
+	}
+	sort.Slice(refs, func(i, j int) bool {
+		return refs[i].UpdatedAt > refs[j].UpdatedAt
+	})
+	return refs, nil
 }
 
 func (a *CLIAdapter) Locate(sessionID string) (string, error) {
+	if strings.TrimSpace(sessionID) == "" {
+		return "", fmt.Errorf("%s: empty session ID", CLIID)
+	}
+	if root, err := CLIRoot(); err == nil {
+		if tpath, ok := TranscriptPathIn(root, sessionID); ok && CheckedFileIn(root, tpath) {
+			return tpath, nil
+		}
+	}
 	return locateIn(a, CLIID, sessionID)
 }
 
@@ -173,14 +198,43 @@ func (a *IDEAdapter) sessionsDir() (string, error) {
 }
 
 func (a *IDEAdapter) Discover() ([]adapter.SessionRef, error) {
-	dir, err := a.sessionsDir()
-	if err != nil {
-		return nil, err
+	var refs []adapter.SessionRef
+	seenPaths := make(map[string]bool)
+	if roots, err := IDERoots(); err == nil {
+		for _, root := range roots {
+			for _, r := range discoverBrainRoot(root, IDEID, true) {
+				if !seenPaths[r.Path] {
+					seenPaths[r.Path] = true
+					refs = append(refs, r)
+				}
+			}
+		}
 	}
-	return discoverDir(dir, IDEID)
+	if dir, err := a.sessionsDir(); err == nil {
+		if legacy, err := discoverDir(dir, IDEID); err == nil {
+			for _, r := range legacy {
+				if !seenPaths[r.Path] {
+					seenPaths[r.Path] = true
+					refs = append(refs, r)
+				}
+			}
+		}
+	}
+	sort.Slice(refs, func(i, j int) bool {
+		return refs[i].UpdatedAt > refs[j].UpdatedAt
+	})
+	return refs, nil
 }
 
 func (a *IDEAdapter) Locate(sessionID string) (string, error) {
+	if strings.TrimSpace(sessionID) == "" {
+		return "", fmt.Errorf("%s: empty session ID", IDEID)
+	}
+	if path, err := locateIDEBrainFailClosed(sessionID); err != nil {
+		return "", err
+	} else if path != "" {
+		return path, nil
+	}
 	return locateIn(a, IDEID, sessionID)
 }
 
@@ -306,13 +360,18 @@ func applyRecord(sess *adapter.Session, rec map[string]any, lineNum int) {
 }
 
 func parseTranscript(runtimeID string, raw []byte) (*adapter.Session, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return &adapter.Session{Runtime: runtimeID, Events: []adapter.Event{}}, nil
+	}
+	if stepSess, ok, err := ParseSteps(runtimeID, trimmed); err != nil {
+		return nil, err
+	} else if ok {
+		return stepSess, nil
+	}
 	sess := &adapter.Session{
 		Runtime: runtimeID,
 		Events:  []adapter.Event{},
-	}
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
-		return sess, nil
 	}
 	if trimmed[0] == '[' {
 		var arr []map[string]any
@@ -474,6 +533,17 @@ func installTo(dir, runtimeID string, session *adapter.Session, raw []byte, sour
 }
 
 func classifyRecord(record map[string]any) adapter.RecordClass {
+	if IsNativeStep(record) {
+		if strVal(record["status"]) != "DONE" {
+			return adapter.RecordMetadata
+		}
+		switch strVal(record["type"]) {
+		case "USER_INPUT", "PLANNER_RESPONSE", "GENERIC":
+			return adapter.RecordContent
+		default:
+			return adapter.RecordMetadata
+		}
+	}
 	switch strVal(record["type"]) {
 	case "status", "metadata", "usage":
 		return adapter.RecordMetadata

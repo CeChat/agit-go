@@ -7,6 +7,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/CeChat/agit-go/internal/domain/install"
 	"github.com/CeChat/agit-go/internal/domain/refs"
 	"github.com/CeChat/agit-go/internal/domain/repo"
 	"github.com/CeChat/agit-go/internal/domain/workspace"
@@ -70,23 +71,96 @@ func addRepoCommands(root *cobra.Command, app *App) {
 	root.AddCommand(initCmd)
 
 	// on / off (workspace auto-save toggle)
+	var (
+		onRepo    string
+		onBranch  string
+		onPublic  bool
+		onPrivate bool
+		onNoHooks bool
+	)
 	onCmd := &cobra.Command{
 		Use:   "on",
 		Short: "Enable automatic session saving in the current directory",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if onPublic && onPrivate {
+				return exitcode.Wrap(exitcode.Usage, fmt.Errorf("--public and --private are mutually exclusive"))
+			}
 			cwd, err := os.Getwd()
 			if err != nil {
 				return err
 			}
-			if err := workspace.SetAutoSave(cwd, true); err != nil {
-				return exitcode.Wrap(exitcode.Precondition, err)
+			if onRepo != "" {
+				r, perr := refs.Parse(onRepo)
+				if perr != nil || r.Owner == "" || r.Repo == "" {
+					return exitcode.Wrap(exitcode.Ref, fmt.Errorf("invalid --repo %q (expected owner/repo)", onRepo))
+				}
+				branch := onBranch
+				if branch == "" {
+					branch = r.Branch
+				}
+				if branch == "" {
+					branch = "main"
+				}
+				rp, rerr := repo.Open(r.Owner, r.Repo)
+				if rerr != nil {
+					return rerr
+				}
+				if !rp.Exists() {
+					if ierr := rp.Init(cmd.Context(), branch); ierr != nil {
+						return ierr
+					}
+				}
+				if berr := workspace.Bind(workspace.Binding{
+					Dir:          cwd,
+					Owner:        r.Owner,
+					Repo:         r.Repo,
+					PinnedBranch: branch,
+					AutoSave:     true,
+				}); berr != nil {
+					return berr
+				}
+			} else {
+				if err := workspace.SetAutoSave(cwd, true); err != nil {
+					return exitcode.Wrap(exitcode.Precondition, err)
+				}
+				if onBranch != "" {
+					if b, _ := workspace.Resolve(cwd); b != nil {
+						b.PinnedBranch = onBranch
+						b.AutoSave = true
+						_ = workspace.Bind(*b)
+					}
+				}
 			}
-			return app.EmitResult("on", map[string]any{"dir": cwd, "auto_save": true}, func() error {
+			hooksInstalled := false
+			if !onNoHooks {
+				if res, herr := install.InstallHooks(install.HookInstallOptions{}); herr == nil && len(res) > 0 {
+					hooksInstalled = true
+				}
+			}
+			vis := ""
+			if onPublic {
+				vis = "public"
+			} else if onPrivate {
+				vis = "private"
+			}
+			return app.EmitResult("on", map[string]any{
+				"dir":             cwd,
+				"auto_save":       true,
+				"visibility":      vis,
+				"hooks_installed": hooksInstalled,
+			}, func() error {
 				fmt.Fprintf(app.Out, "Automatic saving enabled for %s\n", cwd)
 				return nil
 			})
 		},
 	}
+	onCmd.Flags().StringVar(&onRepo, "repo", "", "bind and enable auto-save for owner/repo")
+	onCmd.Flags().StringVar(&onBranch, "branch", "", "pinned branch for auto-save")
+	onCmd.Flags().BoolVar(&onPublic, "public", false, "default publication visibility to public")
+	onCmd.Flags().BoolVar(&onPrivate, "private", false, "default publication visibility to private")
+	onCmd.Flags().BoolVar(&onNoHooks, "no-hooks", false, "skip installing runtime hooks")
+
+	var offKeepHooks bool
 	offCmd := &cobra.Command{
 		Use:   "off",
 		Short: "Disable automatic session saving in the current directory",
@@ -98,12 +172,17 @@ func addRepoCommands(root *cobra.Command, app *App) {
 			if err := workspace.SetAutoSave(cwd, false); err != nil {
 				return exitcode.Wrap(exitcode.Precondition, err)
 			}
-			return app.EmitResult("off", map[string]any{"dir": cwd, "auto_save": false}, func() error {
+			return app.EmitResult("off", map[string]any{
+				"dir":        cwd,
+				"auto_save":  false,
+				"keep_hooks": offKeepHooks,
+			}, func() error {
 				fmt.Fprintf(app.Out, "Automatic saving disabled for %s\n", cwd)
 				return nil
 			})
 		},
 	}
+	offCmd.Flags().BoolVar(&offKeepHooks, "keep-hooks", false, "keep runtime hooks installed")
 	root.AddCommand(onCmd, offCmd)
 
 	// clone

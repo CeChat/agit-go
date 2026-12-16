@@ -155,16 +155,29 @@ func addSecurityCommands(root *cobra.Command, app *App) {
 		Use:   "secrets",
 		Short: "Manage user-registered low-entropy secrets in the encrypted local vault",
 	}
-	secretsCmd.AddCommand(&cobra.Command{
-		Use:   "add <label> <value>",
+	var secretStdin bool
+	secretsAddCmd := &cobra.Command{
+		Use:   "add <label> [value]",
 		Short: "Add a secret to the encrypted local vault",
-		Args:  cobra.ExactArgs(2),
+		Args:  cobra.RangeArgs(1, 2),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			var val string
+			if secretStdin {
+				var rerr error
+				val, rerr = readSecretFromStdin(app.In)
+				if rerr != nil {
+					return rerr
+				}
+			} else if len(args) == 2 {
+				val = args[1]
+			} else {
+				return exitcode.Wrap(exitcode.Usage, fmt.Errorf("secret value or --stdin is required"))
+			}
 			v, err := privacy.OpenVault()
 			if err != nil {
 				return err
 			}
-			if _, err := v.Add(args[0], args[1]); err != nil {
+			if _, err := v.Add(args[0], val); err != nil {
 				return err
 			}
 			return app.EmitResult("secrets add", map[string]string{"label": args[0]}, func() error {
@@ -172,7 +185,9 @@ func addSecurityCommands(root *cobra.Command, app *App) {
 				return nil
 			})
 		},
-	})
+	}
+	secretsAddCmd.Flags().BoolVar(&secretStdin, "stdin", false, "read secret value from standard input")
+	secretsCmd.AddCommand(secretsAddCmd)
 	secretsCmd.AddCommand(&cobra.Command{
 		Use:   "list",
 		Short: "List registered secret labels (values stay hidden)",
@@ -261,4 +276,5 @@ func addSecurityCommands(root *cobra.Command, app *App) {
 	}
 	privacyCmd.Flags().StringVar(&privacyMode, "mode", "public", "privacy mode: public, private, strict")
 	root.AddCommand(privacyCmd)
+	attachSecuritySubcommands(root, app)
 }

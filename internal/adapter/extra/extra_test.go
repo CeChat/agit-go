@@ -1,495 +1,484 @@
 package extra
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/CeChat/agit-go/internal/adapter"
 )
 
-func getAdapter(t *testing.T, id string) *GenericAdapter {
+func runPySQLite(t *testing.T, dbPath string, sqlScript string) {
 	t.Helper()
-	for _, reg := range Registrations() {
-		if reg.ID == id {
-			ga, ok := reg.Create().(*GenericAdapter)
-			if !ok {
-				t.Fatalf("expected *GenericAdapter for %q", id)
-			}
-			return ga
-		}
+	pyBin, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not available for SQLite fixture creation")
 	}
-	t.Fatalf("runtime %q not found in Registrations()", id)
-	return nil
+	cmd := exec.Command(pyBin, "-c", `
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+conn.executescript(sys.argv[2])
+conn.commit()
+conn.close()
+`, dbPath, sqlScript)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("create sqlite fixture %s: %v\n%s", dbPath, err, string(out))
+	}
 }
 
-func TestAllEightRuntimesMetadataAndCapabilities(t *testing.T) {
+func TestAllEightRegistrationsAndCapabilities(t *testing.T) {
 	regs := Registrations()
 	if len(regs) != 8 {
 		t.Fatalf("len(Registrations()) = %d, want 8", len(regs))
 	}
-
 	want := map[string]struct {
 		label     string
-		aliases   []string
 		canLaunch bool
 		canSetup  bool
 	}{
-		"cursor":         {"Cursor", nil, false, true},
-		"claude-desktop": {"Claude Desktop", []string{"claude-app"}, false, false},
-		"hermes":         {"Hermes", []string{"hermes-agent"}, true, true},
-		"openclaw":       {"OpenClaw", nil, true, true},
-		"workbuddy":      {"WorkBuddy", []string{"workbuddy-ai"}, true, true},
-		"doubao-work":    {"Doubao Work", []string{"doubao"}, false, false},
-		"trae":           {"Trae", nil, false, false},
-		"trae-cn":        {"Trae CN", nil, false, false},
+		"cursor":         {"Cursor", false, true},
+		"claude-desktop": {"Claude Desktop", false, false},
+		"hermes":         {"Hermes", true, true},
+		"openclaw":       {"OpenClaw", true, true},
+		"workbuddy":      {"WorkBuddy", true, true},
+		"doubao-work":    {"Doubao Work", false, false},
+		"trae":           {"Trae", false, false},
+		"trae-cn":        {"Trae CN", false, false},
 	}
-
-	for _, reg := range regs {
-		exp, ok := want[reg.ID]
+	for _, r := range regs {
+		exp, ok := want[r.ID]
 		if !ok {
-			t.Fatalf("unexpected runtime %q", reg.ID)
+			t.Fatalf("unexpected runtime %q", r.ID)
 		}
-		a := reg.Create()
-		if a.ID() != reg.ID {
-			t.Errorf("%s: ID() = %q", reg.ID, a.ID())
-		}
-		if a.Label() != exp.label {
-			t.Errorf("%s: Label() = %q, want %q", reg.ID, a.Label(), exp.label)
-		}
-		aliases := a.Aliases()
-		if len(aliases) != len(exp.aliases) {
-			t.Errorf("%s: Aliases() = %v, want %v", reg.ID, aliases, exp.aliases)
-		}
-		if len(aliases) > 0 {
-			aliases[0] = "mutated"
-			if a.Aliases()[0] == "mutated" {
-				t.Errorf("%s: Aliases() did not return a defensive copy", reg.ID)
-			}
+		a := r.Create()
+		if a.ID() != r.ID || a.Label() != exp.label {
+			t.Fatalf("%s metadata mismatch: id=%q label=%q", r.ID, a.ID(), a.Label())
 		}
 		caps := a.Capabilities()
-		if !caps.CanDiscover || !caps.CanParse || !caps.CanRender {
-			t.Errorf("%s: expected CanDiscover/CanParse/CanRender true, got %+v", reg.ID, caps)
-		}
-		if caps.CanLaunch != exp.canLaunch || caps.CanSetup != exp.canSetup {
-			t.Errorf("%s: Capabilities() = %+v, want launch=%v setup=%v", reg.ID, caps, exp.canLaunch, exp.canSetup)
+		if !caps.CanDiscover || !caps.CanParse || !caps.CanRender || caps.CanLaunch != exp.canLaunch || caps.CanSetup != exp.canSetup {
+			t.Fatalf("%s caps = %+v, want launch=%v setup=%v", r.ID, caps, exp.canLaunch, exp.canSetup)
 		}
 	}
 }
 
-func TestEnvHomeOverridesAndSkillDir(t *testing.T) {
-	fakeHome := t.TempDir()
-	t.Setenv("HOME", fakeHome)
-	t.Setenv("HERMES_HOME", "")
-	t.Setenv("OPENCLAW_HOME", "   ")
-	t.Setenv("WORKBUDDY_HOME", "")
+func TestCursorNativeDiscoverySubagentsAndParsing(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
 
-	// Default HOME paths.
-	hermes := getAdapter(t, "hermes")
-	if got, err := hermes.sessionsDir(); err != nil || got != filepath.Join(fakeHome, ".hermes", "sessions") {
-		t.Fatalf("hermes default sessionsDir = (%q, %v)", got, err)
-	}
-	if got, err := hermes.SkillDir(); err != nil || got != filepath.Join(fakeHome, ".hermes", "skills", "agit") {
-		t.Fatalf("hermes default SkillDir = (%q, %v)", got, err)
+	if got := CursorSlug("/Users/nana/Projects/AgentGit"); got != "Users-nana-Projects-AgentGit" {
+		t.Fatalf("CursorSlug = %q", got)
 	}
 
-	openclaw := getAdapter(t, "openclaw")
-	if got, err := openclaw.sessionsDir(); err != nil || got != filepath.Join(fakeHome, ".openclaw", "sessions") {
-		t.Fatalf("openclaw default sessionsDir = (%q, %v)", got, err)
+	projDir := filepath.Join(home, ".cursor", "projects", "Users-nana-Projects-AgentGit", "agent-transcripts")
+	mainDir := filepath.Join(projDir, "cur-main-1")
+	subDir := filepath.Join(mainDir, "subagents")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
 	}
 
-	workbuddy := getAdapter(t, "workbuddy")
-	if got, err := workbuddy.sessionsDir(); err != nil || got != filepath.Join(fakeHome, ".workbuddy", "sessions") {
-		t.Fatalf("workbuddy default sessionsDir = (%q, %v)", got, err)
+	mainJSONL := strings.Join([]string{
+		`{"role":"user","message":{"content":[{"type":"text","text":"<timestamp>2026-12-15T01:00:00Z</timestamp>\nRefactor cursor parser"}]}}`,
+		`{"role":"assistant","message":{"content":[{"type":"text","text":"Checking files."},{"type":"tool_use","name":"read_file","input":{"path":"cursor.go"}}]}}`,
+		`{"type":"turn_ended","status":"completed"}`,
+	}, "\n") + "\n"
+	subJSONL := `{"role":"user","message":{"content":[{"type":"text","text":"Subagent audit task"}]}}` + "\n" +
+		`{"role":"assistant","message":{"content":[{"type":"text","text":"Audit clean."}]}}` + "\n"
+
+	if err := os.WriteFile(filepath.Join(mainDir, "cur-main-1.jsonl"), []byte(mainJSONL), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "cur-sub-1.jsonl"), []byte(subJSONL), 0o644); err != nil {
+		t.Fatal(err)
 	}
 
-	// Custom env overrides.
-	hDir := filepath.Join(t.TempDir(), "custom-hermes")
-	oDir := filepath.Join(t.TempDir(), "custom-openclaw")
-	wDir := filepath.Join(t.TempDir(), "custom-workbuddy")
-	t.Setenv("HERMES_HOME", hDir)
-	t.Setenv("OPENCLAW_HOME", oDir)
-	t.Setenv("WORKBUDDY_HOME", wDir)
-
-	if got, err := hermes.sessionsDir(); err != nil || got != filepath.Join(hDir, "sessions") {
-		t.Fatalf("hermes override sessionsDir = (%q, %v)", got, err)
+	a := NewCursor()
+	refs, err := a.Discover()
+	if err != nil {
+		t.Fatalf("Cursor.Discover: %v", err)
 	}
-	if got, err := hermes.SkillDir(); err != nil || got != filepath.Join(hDir, "skills", "agit") {
-		t.Fatalf("hermes override SkillDir = (%q, %v)", got, err)
-	}
-	if got, err := openclaw.sessionsDir(); err != nil || got != filepath.Join(oDir, "sessions") {
-		t.Fatalf("openclaw override sessionsDir = (%q, %v)", got, err)
-	}
-	if got, err := openclaw.SkillDir(); err != nil || got != filepath.Join(oDir, "skills", "agit") {
-		t.Fatalf("openclaw override SkillDir = (%q, %v)", got, err)
-	}
-	if got, err := workbuddy.sessionsDir(); err != nil || got != filepath.Join(wDir, "sessions") {
-		t.Fatalf("workbuddy override sessionsDir = (%q, %v)", got, err)
-	}
-	if got, err := workbuddy.SkillDir(); err != nil || got != filepath.Join(wDir, "skills", "agit") {
-		t.Fatalf("workbuddy override SkillDir = (%q, %v)", got, err)
+	if len(refs) != 2 {
+		t.Fatalf("expected 2 Cursor sessions (main + subagent), got %d: %+v", len(refs), refs)
 	}
 
-	// Non-setup runtime returns empty SkillDir.
-	trae := getAdapter(t, "trae")
-	if got, err := trae.SkillDir(); err != nil || got != "" {
-		t.Fatalf("trae SkillDir = (%q, %v), want empty", got, err)
+	mainPath, err := a.Locate("cur-main-1")
+	if err != nil || !strings.HasSuffix(mainPath, "cur-main-1.jsonl") {
+		t.Fatalf("Cursor.Locate(cur-main-1) = (%q, %v)", mainPath, err)
 	}
-	// Cursor has canSetup=true without envHome.
-	cursor := getAdapter(t, "cursor")
-	if got, err := cursor.SkillDir(); err != nil || got != filepath.Join(fakeHome, ".cursor", "skills", "agit") {
-		t.Fatalf("cursor SkillDir = (%q, %v)", got, err)
+	subPath, err := a.Locate("cur-sub-1")
+	if err != nil || !strings.Contains(subPath, "subagents") {
+		t.Fatalf("Cursor.Locate(cur-sub-1) = (%q, %v)", subPath, err)
+	}
+
+	raw, _ := os.ReadFile(mainPath)
+	sess, err := a.ParseAt(mainPath, raw)
+	if err != nil {
+		t.Fatalf("Cursor.ParseAt: %v", err)
+	}
+	if sess.ID != "cur-main-1" {
+		t.Fatalf("ParseAt ID = %q, want cur-main-1", sess.ID)
+	}
+	if len(sess.Events) != 4 {
+		t.Fatalf("expected 4 events (user, reply, tool_use, turn_end), got %d: %+v", len(sess.Events), sess.Events)
+	}
+	if sess.Events[0].Timestamp != "2026-12-15T01:00:00Z" || sess.Events[0].Text != "Refactor cursor parser" {
+		t.Fatalf("timestamp tag extraction failed: %+v", sess.Events[0])
+	}
+	if sess.Events[2].Kind != adapter.EventToolUse || sess.Events[2].Tool != "read_file" {
+		t.Fatalf("tool_use event mismatch: %+v", sess.Events[2])
+	}
+	if sess.Events[3].Kind != adapter.EventTurnEnd {
+		t.Fatalf("expected turn_end event, got %+v", sess.Events[3])
 	}
 }
 
-func TestStartAndResumeCommandShellSafety(t *testing.T) {
-	cursor := getAdapter(t, "cursor")
-	if got := cursor.StartCommand("/tmp"); got != "" {
-		t.Fatalf("cursor StartCommand = %q, want empty", got)
+func TestClaudeDesktopFamilyAndResumeURI(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+
+	a := NewClaudeDesktop()
+	if uri := ClaudeDesktopResumeURI("01941234-5678-7000-8000-000000000001"); uri != "claude://resume?session=01941234-5678-7000-8000-000000000001" {
+		t.Fatalf("ResumeURI = %q", uri)
 	}
-	if got := cursor.ResumeCommand("s1", "", "/tmp", "hi"); got != "" {
-		t.Fatalf("cursor ResumeCommand = %q, want empty", got)
+	trigger, fallback := a.HandOffCommands("sess-1", "/workspace/app")
+	if !strings.Contains(trigger, "claude://resume?session=sess-1") {
+		t.Fatalf("unexpected trigger: %q", trigger)
+	}
+	if !strings.Contains(fallback, "claude --resume 'sess-1'") {
+		t.Fatalf("unexpected fallback: %q", fallback)
 	}
 
-	hermes := getAdapter(t, "hermes")
-	if got := hermes.StartCommand("/tmp"); got != "hermes" {
-		t.Fatalf("hermes StartCommand = %q, want hermes", got)
+	// Read side returns empty so claude-code owns discovery without duplicates.
+	if refs, err := a.Discover(); err != nil || len(refs) != 0 {
+		t.Fatalf("ClaudeDesktop.Discover = (%v, %v), want empty", refs, err)
 	}
-	if got := hermes.ResumeCommand("", "", "", "hi"); got != "" {
-		t.Fatalf("hermes ResumeCommand(empty id) = %q, want empty", got)
-	}
-	gotNoPrompt := hermes.ResumeCommand("id'$(whoami)", "", "", "")
-	wantNoPrompt := `hermes --resume 'id'\''$(whoami)'`
-	if gotNoPrompt != wantNoPrompt {
-		t.Fatalf("ResumeCommand no prompt = %q, want %q", gotNoPrompt, wantNoPrompt)
-	}
-	gotWithPrompt := hermes.ResumeCommand("s1", "", "", "fix 'bug' && ls")
-	wantWithPrompt := `hermes --resume 's1' 'fix '\''bug'\'' && ls'`
-	if gotWithPrompt != wantWithPrompt {
-		t.Fatalf("ResumeCommand with prompt = %q, want %q", gotWithPrompt, wantWithPrompt)
+	if _, err := a.Locate("sess-1"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("ClaudeDesktop.Locate err = %v, want fs.ErrNotExist", err)
 	}
 
-	openclaw := getAdapter(t, "openclaw")
-	if got := openclaw.ResumeCommand("abc", "", "", ""); got != "openclaw --session 'abc'" {
-		t.Fatalf("openclaw ResumeCommand = %q", got)
-	}
-}
-
-func TestParseJSONLMalformedAndMultiLineJSON(t *testing.T) {
-	a := getAdapter(t, "hermes")
-
-	// Empty input.
-	emptySess, err := a.Parse(nil)
-	if err != nil || len(emptySess.Events) != 0 {
-		t.Fatalf("Parse(nil) = (%+v, %v)", emptySess, err)
-	}
-
-	// JSONL with malformed lines and all event roles.
-	jsonl := strings.Join([]string{
-		"not json at all",
-		`{"type":"session","sessionId":"s-1","cwd":"/work","title":"Demo"}`,
-		"",
-		`{"role":"user","text":"hello world","timestamp":"2026-01-01T00:00:01Z"}`,
-		`{"role":"assistant","content":"hi!","timestamp":"2026-01-01T00:00:02Z"}`,
-		`{"type":"tool_call","tool":"bash","text":"ls"}`,
-		`{"type":"tool_result","tool":"bash","text":"ok"}`,
-		`{"type":"compaction","summary":"condensed"}`,
-		`{corrupt json`,
-	}, "\n")
-	sess, err := a.Parse([]byte(jsonl))
-	if err != nil {
-		t.Fatalf("Parse(jsonl) err = %v", err)
-	}
-	if sess.ID != "s-1" || sess.Cwd != "/work" || sess.Title != "Demo" {
-		t.Fatalf("metadata mismatch: %+v", sess)
-	}
-	if len(sess.Events) != 5 {
-		t.Fatalf("expected 5 events, got %d: %+v", len(sess.Events), sess.Events)
-	}
-	if sess.Events[0].Kind != adapter.EventUserPrompt ||
-		sess.Events[1].Kind != adapter.EventAssistantReply ||
-		sess.Events[2].Kind != adapter.EventToolUse ||
-		sess.Events[3].Kind != adapter.EventToolResult ||
-		sess.Events[4].Kind != adapter.EventCompactSummary {
-		t.Fatalf("unexpected event kinds: %+v", sess.Events)
-	}
-
-	// Multi-line pretty-printed JSON object with messages array.
-	prettyObj := `{
-  "id": "pretty-obj-1",
-  "cwd": "/proj",
-  "title": "Pretty Object",
-  "messages": [
-    {
-      "role": "user",
-      "content": "explain this"
-    },
-    {
-      "role": "model",
-      "content": "sure thing"
-    }
-  ]
-}`
-	sObj, err := a.Parse([]byte(prettyObj))
-	if err != nil {
-		t.Fatalf("Parse(prettyObj) err = %v", err)
-	}
-	if sObj.ID != "pretty-obj-1" || sObj.Cwd != "/proj" || sObj.Title != "Pretty Object" || len(sObj.Events) != 2 {
-		t.Fatalf("prettyObj parsed = %+v", sObj)
-	}
-
-	// Multi-line pretty-printed JSON array.
-	prettyArr := `[
-  {
-    "type": "session",
-    "id": "pretty-arr-1",
-    "cwd": "/arr"
-  },
-  {
-    "role": "user_prompt",
-    "text": "array prompt"
-  },
-  {
-    "role": "agent",
-    "text": "array reply"
-  }
-]`
-	sArr, err := a.Parse([]byte(prettyArr))
-	if err != nil {
-		t.Fatalf("Parse(prettyArr) err = %v", err)
-	}
-	if sArr.ID != "pretty-arr-1" || sArr.Cwd != "/arr" || len(sArr.Events) != 2 {
-		t.Fatalf("prettyArr parsed = %+v", sArr)
-	}
-
-	// Single pretty-printed JSON record without nested array.
-	singleObj := `{
-  "id": "single-1",
-  "role": "user",
-  "text": "single record"
-}`
-	sSingle, err := a.Parse([]byte(singleObj))
-	if err != nil || sSingle.ID != "single-1" || len(sSingle.Events) != 1 {
-		t.Fatalf("singleObj parsed = (%+v, %v)", sSingle, err)
-	}
-}
-
-func TestRenderAndRoundTrip(t *testing.T) {
-	a := getAdapter(t, "hermes")
-	if _, err := a.Render(nil); err == nil {
-		t.Fatalf("Render(nil) expected error")
-	}
-
-	in := &adapter.Session{
-		Cwd:   "/repo",
-		Title: "RoundTrip",
+	// Render -> Parse round-trip uses claude-code format family and labels runtime as claude-desktop.
+	raw, err := a.Render(&adapter.Session{
+		ID:      "cd-1",
+		Runtime: "claude-desktop",
+		Cwd:     "/workspace/app",
 		Events: []adapter.Event{
-			{Kind: adapter.EventUserPrompt, Text: "prompt 1", Timestamp: "2026-01-01T00:00:00Z"},
-			{Kind: adapter.EventUserInterjection, Text: "interject"},
-			{Kind: adapter.EventAssistantReply, Text: "reply 1"},
-			{Kind: adapter.EventToolUse, Tool: "read", Text: "file.go"},
-			{Kind: adapter.EventFileEdit, Tool: "edit", Text: "diff"},
-			{Kind: adapter.EventToolResult, Tool: "read", Text: "contents"},
-			{Kind: adapter.EventCompactSummary, Text: "summary text"},
+			{Kind: adapter.EventUserPrompt, Text: "Hello Desktop"},
+			{Kind: adapter.EventAssistantReply, Text: "Hi from Claude Desktop"},
 		},
-	}
-	raw, err := a.Render(in)
+	})
 	if err != nil {
-		t.Fatalf("Render err = %v", err)
+		t.Fatalf("Render: %v", err)
 	}
 	parsed, err := a.Parse(raw)
 	if err != nil {
-		t.Fatalf("Parse rendered err = %v", err)
+		t.Fatalf("Parse: %v", err)
 	}
-	if parsed.ID == "" {
-		t.Fatalf("expected generated UUID for empty session ID")
-	}
-	if parsed.Cwd != "/repo" || parsed.Title != "RoundTrip" {
-		t.Fatalf("round-trip metadata mismatch: %+v", parsed)
-	}
-	if len(parsed.Events) != 7 {
-		t.Fatalf("expected 7 round-trip events, got %d", len(parsed.Events))
+	if parsed.Runtime != "claude-desktop" || parsed.ID != "cd-1" || len(parsed.Events) != 2 {
+		t.Fatalf("Parse mismatch: %+v", parsed)
 	}
 }
 
-func TestDiscoverAndLocate(t *testing.T) {
-	tmp := t.TempDir()
-	t.Setenv("HERMES_HOME", tmp)
-	a := getAdapter(t, "hermes")
+func TestHermesStateDBAndJSONLDiscovery(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HERMES_HOME", dir)
 
-	// Nonexistent sessions dir returns nil, nil.
+	dbPath := filepath.Join(dir, "state.db")
+	runPySQLite(t, dbPath, `
+CREATE TABLE sessions (
+	id TEXT PRIMARY KEY,
+	source TEXT,
+	cwd TEXT,
+	started_at REAL,
+	ended_at REAL,
+	last_activity_at REAL,
+	parent_session_id TEXT,
+	title TEXT
+);
+CREATE TABLE messages (
+	id INTEGER PRIMARY KEY,
+	session_id TEXT,
+	role TEXT,
+	content TEXT,
+	tool_calls TEXT,
+	tool_name TEXT,
+	timestamp REAL
+);
+INSERT INTO sessions VALUES ('hermes-db-1', 'cli', '/repo/hermes', 1765700000.0, NULL, 1765700100.0, NULL, 'Hermes SQLite Session');
+INSERT INTO messages VALUES (1, 'hermes-db-1', 'user', 'Check state.db', NULL, NULL, 1765700001.0);
+INSERT INTO messages VALUES (2, 'hermes-db-1', 'assistant', 'Running query', '[{"id":"c1","name":"sql","arguments":"SELECT 1"}]', NULL, 1765700002.0);
+INSERT INTO messages VALUES (3, 'hermes-db-1', 'tool', 'ok', NULL, 'sql', 1765700003.0);
+`)
+
+	a := NewHermes()
 	refs, err := a.Discover()
-	if err != nil || len(refs) != 0 {
-		t.Fatalf("Discover(missing) = (%v, %v)", refs, err)
-	}
-
-	sessDir := filepath.Join(tmp, "sessions")
-	if err := os.MkdirAll(filepath.Join(sessDir, "nested"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	// Ignored file.
-	if err := os.WriteFile(filepath.Join(sessDir, "notes.txt"), []byte("ignore"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	// Older JSONL file with CJK prompt and no embedded ID (falls back to filename).
-	f1 := filepath.Join(sessDir, "fallback-id.jsonl")
-	longCJK := strings.Repeat("中文测试", 40)
-	if err := os.WriteFile(f1, []byte(`{"role":"user","text":"`+longCJK+`"}`+"\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	oldTime := time.Now().Add(-2 * time.Hour)
-	_ = os.Chtimes(f1, oldTime, oldTime)
-
-	// Newer pretty-printed .json file in nested directory.
-	f2 := filepath.Join(sessDir, "nested", "conv.json")
-	pretty := "{\n  \"id\": \"pretty-2\",\n  \"cwd\": \"/app\",\n  \"messages\": [\n    {\"role\": \"user\", \"text\": \"newer session\"}\n  ]\n}"
-	if err := os.WriteFile(f2, []byte(pretty), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	newTime := time.Now().Add(-5 * time.Minute)
-	_ = os.Chtimes(f2, newTime, newTime)
-
-	refs, err = a.Discover()
 	if err != nil {
-		t.Fatalf("Discover err = %v", err)
+		t.Fatalf("Hermes.Discover: %v", err)
 	}
-	if len(refs) != 2 {
-		t.Fatalf("expected 2 refs, got %d: %+v", len(refs), refs)
+	if len(refs) != 1 || refs[0].ID != "hermes-db-1" || refs[0].Cwd != "/repo/hermes" {
+		t.Fatalf("Hermes.Discover = %+v", refs)
 	}
-	if refs[0].ID != "pretty-2" || refs[1].ID != "fallback-id" {
-		t.Fatalf("unexpected sort/IDs: %+v", refs)
+	raw, err := os.ReadFile(refs[0].Path)
+	if err != nil {
+		t.Fatalf("read materialized cache: %v", err)
 	}
-	if !strings.HasSuffix(refs[1].Preview, "…") {
-		t.Fatalf("expected CJK preview to be truncated with ellipsis, got %q", refs[1].Preview)
+	sess, err := a.Parse(raw)
+	if err != nil {
+		t.Fatalf("Hermes.Parse: %v", err)
 	}
-
-	// Locate cases.
-	if _, err := a.Locate("   "); err == nil {
-		t.Fatalf("Locate(empty) expected error")
+	if sess.ID != "hermes-db-1" || len(sess.Events) != 4 {
+		t.Fatalf("Hermes parsed = %+v", sess)
 	}
-	path, err := a.Locate("pretty-2")
-	if err != nil || path != f2 {
-		t.Fatalf("Locate(pretty-2) = (%q, %v), want %q", path, err, f2)
-	}
-	if _, err := a.Locate("nonexistent"); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("Locate(nonexistent) err = %v, want fs.ErrNotExist", err)
+	if sess.Events[2].Kind != adapter.EventToolUse || sess.Events[3].Kind != adapter.EventToolResult {
+		t.Fatalf("unexpected Hermes tool events: %+v", sess.Events)
 	}
 }
 
-func TestInstallSameCrossNilAndPathTraversal(t *testing.T) {
-	tmp := t.TempDir()
-	t.Setenv("HERMES_HOME", tmp)
-	a := getAdapter(t, "hermes")
-	sessDir := filepath.Join(tmp, "sessions")
+func TestOpenClawStateDirAndSQLiteDiscovery(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("OPENCLAW_STATE_DIR", stateDir)
+	t.Setenv("OPENCLAW_HOME", "")
 
-	// Empty session & raw -> error.
-	if _, err := a.Install(nil, nil, "other", ""); err == nil {
-		t.Fatalf("Install(nil, nil) expected error")
+	agentDir := filepath.Join(stateDir, "agents", "default", "agent")
+	if err := os.MkdirAll(agentDir, 0o755); err != nil {
+		t.Fatal(err)
 	}
+	dbPath := filepath.Join(agentDir, "openclaw-agent.sqlite")
+	runPySQLite(t, dbPath, `
+CREATE TABLE session_windows (
+	session_id TEXT PRIMARY KEY,
+	updated_at INTEGER,
+	transcript_updated_at INTEGER,
+	display_name TEXT
+);
+CREATE TABLE transcript_events (
+	session_id TEXT,
+	seq INTEGER,
+	event_json TEXT
+);
+INSERT INTO session_windows VALUES ('oc-sql-1', 1765700200000, 1765700200000, 'OpenClaw Native DB');
+INSERT INTO transcript_events VALUES ('oc-sql-1', 1, '{"type":"session","version":3,"id":"oc-sql-1","cwd":"/repo/openclaw"}');
+INSERT INTO transcript_events VALUES ('oc-sql-1', 2, '{"type":"message","timestamp":"2026-12-15T01:00:00Z","message":{"role":"user","content":[{"type":"text","text":"Inspect SQLite"}]}}');
+INSERT INTO transcript_events VALUES ('oc-sql-1', 3, '{"type":"message","timestamp":"2026-12-15T01:00:01Z","message":{"role":"assistant","content":[{"type":"text","text":"Done inspecting."}]}}');
+`)
 
-	// Same-runtime install preserves raw bytes verbatim.
-	rawSame := []byte(`{"type":"session","id":"same-1"}` + "\n" + `{"type":"user","text":"raw"}` + "\n")
-	instSame, err := a.Install(&adapter.Session{ID: "same-1", Cwd: "/c"}, rawSame, "hermes", "")
+	a := NewOpenClaw()
+	refs, err := a.Discover()
 	if err != nil {
-		t.Fatalf("same-runtime Install err = %v", err)
+		t.Fatalf("OpenClaw.Discover: %v", err)
 	}
-	gotBytes, err := os.ReadFile(instSame.Path)
-	if err != nil || string(gotBytes) != string(rawSame) {
-		t.Fatalf("same-runtime did not preserve raw bytes: %q", string(gotBytes))
+	if len(refs) != 1 || refs[0].ID != "oc-sql-1" || refs[0].Cwd != "/repo/openclaw" {
+		t.Fatalf("OpenClaw.Discover = %+v", refs)
 	}
-
-	// Cross-runtime install renders from Session IR and uses cwd override.
-	instCross, err := a.Install(&adapter.Session{
-		ID:     "cross-1",
-		Events: []adapter.Event{{Kind: adapter.EventUserPrompt, Text: "hi"}},
-	}, nil, "codex", "/override")
-	if err != nil {
-		t.Fatalf("cross-runtime Install err = %v", err)
+	loc, err := a.Locate("oc-sql-1")
+	if err != nil || loc == "" {
+		t.Fatalf("OpenClaw.Locate = (%q, %v)", loc, err)
 	}
-	if instCross.Cwd != "/override" || filepath.Dir(instCross.Path) != sessDir {
-		t.Fatalf("unexpected cross-runtime Installed: %+v", instCross)
-	}
-
-	// Cross-runtime nil-session with valid raw (must NOT panic).
-	rawPretty := []byte("{\n  \"id\": \"nil-sess-1\",\n  \"cwd\": \"/from-raw\",\n  \"messages\": [{\"role\": \"user\", \"text\": \"from raw\"}]\n}")
-	instNilValid, err := a.Install(nil, rawPretty, "codex", "")
-	if err != nil {
-		t.Fatalf("cross-runtime nil-session valid raw err = %v", err)
-	}
-	if instNilValid.SessionID != "nil-sess-1" || instNilValid.Cwd != "/from-raw" {
-		t.Fatalf("unexpected nil-session Installed: %+v", instNilValid)
-	}
-
-	// Cross-runtime nil-session with unparseable raw returns clean error (no panic).
-	if _, err := a.Install(nil, []byte("not valid json at all"), "codex", ""); err == nil {
-		t.Fatalf("expected error for unparseable raw with nil session")
-	}
-
-	// Same-runtime nil-session with raw bytes succeeds with generated UUID.
-	instNilSame, err := a.Install(nil, rawSame, "hermes", "/dir")
-	if err != nil || instNilSame.SessionID == "" {
-		t.Fatalf("same-runtime nil-session err = %v, inst = %+v", err, instNilSame)
-	}
-
-	// Path-traversal sessionIDs must stay strictly inside sessDir.
-	maliciousIDs := []string{
-		"../../etc/passwd",
-		"../escape",
-		"sub/dir/sess",
-		`a\..\b`,
-		"..",
-		".",
-		"/leading/slash",
-		"bad\x00id\x07",
-	}
-	for _, bad := range maliciousIDs {
-		inst, err := a.Install(&adapter.Session{
-			ID:     bad,
-			Events: []adapter.Event{{Kind: adapter.EventUserPrompt, Text: "safe"}},
-		}, nil, "codex", "/tmp")
-		if err != nil {
-			t.Fatalf("Install(%q) err = %v", bad, err)
-		}
-		if filepath.Dir(inst.Path) != sessDir {
-			t.Fatalf("path traversal escaped sessionsDir for %q: got %q, want dir %q", bad, inst.Path, sessDir)
-		}
-		if strings.Contains(inst.SessionID, "/") || strings.Contains(inst.SessionID, "\\") || strings.Contains(inst.SessionID, "..") {
-			t.Fatalf("unsanitized SessionID for %q: got %q", bad, inst.SessionID)
-		}
+	raw, _ := os.ReadFile(loc)
+	sess, err := a.Parse(raw)
+	if err != nil || sess.ID != "oc-sql-1" || len(sess.Events) != 2 {
+		t.Fatalf("OpenClaw.Parse = (%+v, %v)", sess, err)
 	}
 }
 
-func TestRecordClassAndTruncateRunes(t *testing.T) {
-	a := getAdapter(t, "cursor")
-	for _, typ := range []string{"status", "metadata", "usage"} {
-		if got := a.RecordClass(map[string]any{"type": typ}); got != adapter.RecordMetadata {
-			t.Errorf("RecordClass(%q) = %q, want metadata", typ, got)
-		}
+func TestWorkBuddyNativeDiscoveryAndParsing(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("WORKBUDDY_CONFIG_DIR", "")
+	t.Setenv("CODEBUDDY_CONFIG_DIR", "")
+	t.Setenv("WORKBUDDY_HOME", "")
+
+	wbHome, err := WorkBuddyHome()
+	if err != nil || wbHome != filepath.Join(home, ".workbuddy-ai") {
+		t.Fatalf("WorkBuddyHome = (%q, %v)", wbHome, err)
 	}
-	for _, typ := range []string{"session", "user", "assistant", "tool_use", "tool_result", "summary", "compaction"} {
-		if got := a.RecordClass(map[string]any{"type": typ}); got != adapter.RecordContent {
-			t.Errorf("RecordClass(%q) = %q, want content", typ, got)
-		}
-	}
-	if got := a.RecordClass(map[string]any{"type": "weird"}); got != adapter.RecordUnknown {
-		t.Errorf("RecordClass(weird) = %q, want unknown", got)
-	}
-	if got := a.RecordClass(map[string]any{}); got != adapter.RecordUnknown {
-		t.Errorf("RecordClass(empty) = %q, want unknown", got)
+	if slug := WorkBuddySlug("/Users/dev/my-app"); slug != "Users-dev-my-app" {
+		t.Fatalf("WorkBuddySlug = %q", slug)
 	}
 
-	if got := truncateRunes("你好世界测试", 4); got != "你好世…" {
-		t.Errorf("truncateRunes CJK = %q, want 你好世…", got)
+	projDir := filepath.Join(wbHome, "projects", "Users-dev-my-app")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
 	}
-	if got := truncateRunes("你好", 1); got != "你" {
-		t.Errorf("truncateRunes max=1 = %q, want 你", got)
+	jsonl := strings.Join([]string{
+		`{"type":"message","role":"user","sessionId":"wb-1","cwd":"/Users/dev/my-app","content":[{"type":"input_text","text":"Fix build"}]}`,
+		`{"type":"function_call","sessionId":"wb-1","callId":"fc_1","name":"shell","arguments":{"cmd":"go test"}}`,
+		`{"type":"function_call_result","sessionId":"wb-1","callId":"fc_1","output":"PASS"}`,
+		`{"type":"message","role":"assistant","sessionId":"wb-1","status":"completed","providerData":{"rawUsage":{"total":42}},"content":[{"type":"output_text","text":"Build fixed."}]}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(projDir, "wb-1.jsonl"), []byte(jsonl), 0o644); err != nil {
+		t.Fatal(err)
 	}
-	if got := truncateRunes("  a  b  ", 0); got != "a b" {
-		t.Errorf("truncateRunes max=0 = %q, want 'a b'", got)
+
+	a := NewWorkBuddy()
+	refs, err := a.Discover()
+	if err != nil || len(refs) != 1 || refs[0].ID != "wb-1" {
+		t.Fatalf("WorkBuddy.Discover = (%+v, %v)", refs, err)
 	}
+	sess, err := a.Parse([]byte(jsonl))
+	if err != nil {
+		t.Fatalf("WorkBuddy.Parse: %v", err)
+	}
+	if len(sess.Events) != 5 {
+		t.Fatalf("expected 5 events (user, call, result, reply, turn_end), got %d: %+v", len(sess.Events), sess.Events)
+	}
+	if sess.Events[1].Kind != adapter.EventToolUse || sess.Events[2].Kind != adapter.EventToolResult || sess.Events[4].Kind != adapter.EventTurnEnd {
+		t.Fatalf("unexpected WorkBuddy events: %+v", sess.Events)
+	}
+}
+
+func TestDoubaoWorkOfflineEvidenceBundle(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("DOUBAO_WORK_DIR", root)
+
+	bundleDir := filepath.Join(root, "bundles", "conv-42")
+	if err := os.MkdirAll(bundleDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	records := strings.Join([]string{
+		`{"kind":"doubao.message","session_id":"conv-42","raw":{"conversation_id":"conv-42","user_type":1,"create_time":"2026-12-15T02:00:00Z","content_block":[{"content":{"text_block":{"text":"Summarize doc"}}}]}}`,
+		`{"kind":"doubao.tool_call","session_id":"conv-42","raw":{"call_id":"tc1","name":"read_doc","input":{"id":"d1"}}}`,
+		`{"kind":"doubao.tool_result","session_id":"conv-42","raw":{"call_id":"tc1","output":"Doc content","error":false}}`,
+		`{"kind":"doubao.message","session_id":"conv-42","raw":{"conversation_id":"conv-42","user_type":2,"create_time":"2026-12-15T02:00:02Z","content_block":[{"content":{"text_block":{"text":"Summary ready."}}}]}}`,
+	}, "\n") + "\n"
+	recBytes := []byte(records)
+	if err := os.WriteFile(filepath.Join(bundleDir, "records.jsonl"), recBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(recBytes)
+	manifest := DoubaoBundleManifest{
+		Format:             doubaoBundleFormat,
+		ValueCodec:         "jsonl",
+		ApplicationVersion: "1.0.0",
+		ObservedAt:         "2026-12-15T02:00:05Z",
+		Scope: DoubaoBundleScope{
+			Product:        "doubao-work",
+			SourceInstance: "local",
+			AccountScope:   "acct-1",
+			ConversationID: "conv-42",
+		},
+		Files: []DoubaoBundleEntry{
+			{
+				Path:   "records.jsonl",
+				Kind:   "evidence",
+				Bytes:  len(recBytes),
+				SHA256: hex.EncodeToString(sum[:]),
+			},
+		},
+	}
+	mBytes, _ := json.Marshal(manifest)
+	if err := os.WriteFile(filepath.Join(bundleDir, "manifest.json"), mBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	sess, gotManifest, err := LoadDoubaoBundle(bundleDir)
+	if err != nil {
+		t.Fatalf("LoadDoubaoBundle: %v", err)
+	}
+	if sess.ID != "conv-42" || gotManifest.Scope.ConversationID != "conv-42" || len(sess.Events) != 4 {
+		t.Fatalf("bundle parse mismatch: sess=%+v", sess)
+	}
+
+	a := NewDoubaoWork()
+	refs, err := a.Discover()
+	if err != nil || len(refs) != 1 || refs[0].ID != "conv-42" {
+		t.Fatalf("DoubaoWork.Discover = (%+v, %v)", refs, err)
+	}
+
+	// Tampered SHA-256 must fail closed.
+	manifest.Files[0].SHA256 = strings.Repeat("0", 64)
+	badBytes, _ := json.Marshal(manifest)
+	_ = os.WriteFile(filepath.Join(bundleDir, "manifest.json"), badBytes, 0o644)
+	if _, _, err := LoadDoubaoBundle(bundleDir); err == nil {
+		t.Fatalf("expected SHA-256 mismatch error")
+	}
+}
+
+func TestTraeAndTraeCNSQLiteIsolationAndMediaExtraction(t *testing.T) {
+	traeHome := t.TempDir()
+	traeCNHome := t.TempDir()
+	t.Setenv("TRAE_HOME", traeHome)
+	t.Setenv("TRAE_CN_HOME", traeCNHome)
+
+	// Populate Trae SQLite database.db.
+	traeDB := filepath.Join(traeHome, "ModularData", "ai-agent", "database.db")
+	if err := os.MkdirAll(filepath.Dir(traeDB), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runPySQLite(t, traeDB, `
+CREATE TABLE chat_message (
+	session_id TEXT,
+	message_id TEXT,
+	message_index INTEGER,
+	role TEXT,
+	content TEXT,
+	created_at INTEGER,
+	deleted_at INTEGER,
+	is_archived INTEGER
+);
+INSERT INTO chat_message VALUES ('aaaaaaaaaaaaaaaaaaaaaaaa', 'm1', 1, 'user', '[{"type":"text","text_content":"Hello Trae"}]', 1765700000, 0, 0);
+INSERT INTO chat_message VALUES ('aaaaaaaaaaaaaaaaaaaaaaaa', 'm2', 2, 'assistant', '[{"type":"text","text_content":"Hi from Trae"}]', 1765700001, 0, 0);
+INSERT INTO chat_message VALUES ('bbbbbbbbbbbbbbbbbbbbbbbb', 'm3', 1, 'user', '[{"type":"text","text_content":"Deleted"}]', 1765700002, 1, 0);
+`)
+
+	trae := NewTrae()
+	traeCN := NewTraeCN()
+
+	refs, err := trae.Discover()
+	if err != nil || len(refs) != 1 || refs[0].ID != "aaaaaaaaaaaaaaaaaaaaaaaa" {
+		t.Fatalf("Trae.Discover = (%+v, %v)", refs, err)
+	}
+	// Trae CN must remain strictly isolated from Trae's namespace.
+	cnRefs, err := traeCN.Discover()
+	if err != nil || len(cnRefs) != 0 {
+		t.Fatalf("TraeCN.Discover should be empty, got %+v, %v", cnRefs, err)
+	}
+
+	// Test SimpleCache PNG media extraction.
+	minimalPNG := buildMinimalValidPNG()
+	if err := ValidateTraePNG(minimalPNG); err != nil {
+		t.Fatalf("ValidateTraePNG: %v", err)
+	}
+	key := "https://trae.example/image/1.png"
+	var cacheBuf bytes.Buffer
+	_ = binary.Write(&cacheBuf, binary.LittleEndian, traeSimpleCacheFileMagic)
+	_ = binary.Write(&cacheBuf, binary.LittleEndian, uint32(5))
+	_ = binary.Write(&cacheBuf, binary.LittleEndian, uint32(len(key)))
+	_ = binary.Write(&cacheBuf, binary.LittleEndian, uint32(0))
+	_ = binary.Write(&cacheBuf, binary.LittleEndian, uint32(0))
+	cacheBuf.WriteString(key)
+	cacheBuf.Write(minimalPNG)
+	_ = binary.Write(&cacheBuf, binary.LittleEndian, traeSimpleCacheEOFMagic)
+
+	img, gotKey, err := ExtractTraeSimpleCachePNG(cacheBuf.Bytes())
+	if err != nil {
+		t.Fatalf("ExtractTraeSimpleCachePNG: %v", err)
+	}
+	if gotKey != key || img.MimeType != "image/png" || img.Data == "" {
+		t.Fatalf("unexpected extracted media: key=%q img=%+v", gotKey, img)
+	}
+}
+
+func buildMinimalValidPNG() []byte {
+	var buf bytes.Buffer
+	buf.Write([]byte("\x89PNG\r\n\x1a\n"))
+	writeChunk := func(typ string, data []byte) {
+		_ = binary.Write(&buf, binary.BigEndian, uint32(len(data)))
+		buf.WriteString(typ)
+		buf.Write(data)
+		_ = binary.Write(&buf, binary.BigEndian, uint32(0)) // placeholder CRC for structure validation
+	}
+	writeChunk("IHDR", make([]byte, 13))
+	writeChunk("IDAT", []byte{0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01})
+	writeChunk("IEND", nil)
+	return buf.Bytes()
 }

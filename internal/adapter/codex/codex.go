@@ -103,27 +103,62 @@ func (a *Adapter) ResumeCommand(sessionID string, _ string, _ string, prompt str
 }
 
 func (a *Adapter) Discover() ([]adapter.SessionRef, error) {
-	root, err := SessionsDir()
-	if err != nil {
-		return nil, err
-	}
-	if _, err := os.Stat(root); errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
-
+	seenPaths := make(map[string]bool)
+	seenIDs := make(map[string]bool)
 	var refs []adapter.SessionRef
-	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return nil
-		}
-		name := d.Name()
-		if strings.HasPrefix(name, "rollout-") && strings.HasSuffix(name, ".jsonl") {
-			if ref, ok := inspectFile(path); ok {
-				refs = append(refs, ref)
+
+	// Fast path: SQLite state_<N>.sqlite threads index (matches upstream codex_index.rs).
+	if dbPath, ok := IndexPath(); ok {
+		if threads, ok := QueryThreads(dbPath); ok {
+			for _, th := range threads {
+				if th.Archived || isSubagentSource(th.ThreadSource, th.Source) {
+					continue
+				}
+				if ref, ok := threadToSessionRef(th); ok {
+					abs, _ := filepath.Abs(ref.Path)
+					seenPaths[abs] = true
+					seenIDs[ref.ID] = true
+					refs = append(refs, ref)
+				}
 			}
 		}
-		return nil
-	})
+	}
+
+	// Walk sessions/ and archived_sessions/ for any rollouts not present in the SQLite index.
+	dirs := []string{}
+	if root, err := SessionsDir(); err == nil {
+		dirs = append(dirs, root)
+	}
+	if archived, err := ArchivedSessionsDir(); err == nil {
+		dirs = append(dirs, archived)
+	}
+
+	for _, dir := range dirs {
+		if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return nil
+			}
+			name := d.Name()
+			if !strings.HasPrefix(name, "rollout-") || !strings.HasSuffix(name, ".jsonl") {
+				return nil
+			}
+			abs, _ := filepath.Abs(path)
+			if seenPaths[abs] {
+				return nil
+			}
+			if ref, ok := inspectFile(path); ok {
+				if !seenIDs[ref.ID] {
+					seenPaths[abs] = true
+					seenIDs[ref.ID] = true
+					refs = append(refs, ref)
+				}
+			}
+			return nil
+		})
+	}
 
 	sort.Slice(refs, func(i, j int) bool {
 		return refs[i].UpdatedAt > refs[j].UpdatedAt
@@ -134,6 +169,14 @@ func (a *Adapter) Discover() ([]adapter.SessionRef, error) {
 func (a *Adapter) Locate(sessionID string) (string, error) {
 	if strings.TrimSpace(sessionID) == "" {
 		return "", errors.New("codex: empty session ID")
+	}
+	// Fast path: SQLite threads index lookup by ID (includes archived rows).
+	if dbPath, ok := IndexPath(); ok {
+		if th, ok := QueryThreadByID(dbPath, sessionID); ok {
+			if st, err := os.Stat(th.RolloutPath); err == nil && !st.IsDir() {
+				return th.RolloutPath, nil
+			}
+		}
 	}
 	refs, err := a.Discover()
 	if err != nil {
@@ -151,6 +194,20 @@ func (a *Adapter) Locate(sessionID string) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("codex: session %q not found: %w", sessionID, fs.ErrNotExist)
+}
+
+func openLimited(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	buf := make([]byte, maxBytes)
+	n, err := f.Read(buf)
+	if err != nil && n == 0 {
+		return nil, err
+	}
+	return buf[:n], nil
 }
 
 func inspectFile(path string) (adapter.SessionRef, bool) {

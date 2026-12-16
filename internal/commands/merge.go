@@ -6,7 +6,9 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/CeChat/agit-go/internal/domain/privacy"
 	"github.com/CeChat/agit-go/internal/domain/repo"
+	"github.com/CeChat/agit-go/internal/domain/secrets"
 	"github.com/CeChat/agit-go/internal/exitcode"
 	"github.com/CeChat/agit-go/internal/hub"
 	"github.com/CeChat/agit-go/internal/infra"
@@ -50,6 +52,7 @@ func addMergeRemoteCommands(root *cobra.Command, app *App) {
 		},
 	}
 	mergeCmd.Flags().StringVarP(&mergeMsg, "message", "m", "", "merge commit message")
+	attachMergeSubcommands(mergeCmd, app)
 	root.AddCommand(mergeCmd)
 
 	// cherry-pick
@@ -119,12 +122,25 @@ func addMergeRemoteCommands(root *cobra.Command, app *App) {
 	root.AddCommand(revertCmd)
 
 	// push
-	var pushRemote string
+	var (
+		pushRemote       string
+		pushAll          bool
+		pushVerify       bool
+		pushPrivate      bool
+		pushPublic       bool
+		pushAllowSecrets bool
+		pushAudit        bool
+		pushDryRun       bool
+		pushShowPreview  bool
+	)
 	pushCmd := &cobra.Command{
 		Use:   "push [owner/repo@branch]",
 		Short: "Publish a saved session branch to remote Hub",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if pushPublic && pushPrivate {
+				return exitcode.Wrap(exitcode.Usage, fmt.Errorf("--public and --private are mutually exclusive"))
+			}
 			var targetArg string
 			if len(args) > 0 {
 				targetArg = args[0]
@@ -137,9 +153,75 @@ func addMergeRemoteCommands(root *cobra.Command, app *App) {
 			if err != nil {
 				return err
 			}
+
+			branches := []string{target.Branch}
+			if pushAll {
+				if allBr, berr := rp.Branches(cmd.Context()); berr == nil && len(allBr) > 0 {
+					branches = allBr
+				}
+			}
+
+			mode := privacy.ModePrivate
+			if pushPublic {
+				mode = privacy.ModePublic
+			}
+			var totalFindings int
+			if pushVerify || pushAudit || pushShowPreview || !pushAllowSecrets {
+				var custom []string
+				if v, verr := privacy.OpenVault(); verr == nil {
+					custom, _ = v.Values()
+				}
+				scanner, serr := secrets.New(secrets.Options{CustomSecrets: custom})
+				if serr == nil {
+					for _, br := range branches {
+						sess, sserr := rp.ShowSession(cmd.Context(), br)
+						if sserr != nil || sess == nil {
+							continue
+						}
+						findings := scanner.ScanSession(sess)
+						totalFindings += len(findings)
+						if (pushVerify || pushAudit) && !pushAllowSecrets && len(findings) > 0 {
+							dec := privacy.Evaluate(findings, mode)
+							if dec.Action == privacy.ActionBlock {
+								return exitcode.Wrap(exitcode.Policy, fmt.Errorf("push blocked on %s: %d secret finding(s) (%s)", br, len(findings), dec.Reason))
+							}
+						}
+					}
+				}
+			}
+
+			visibility := ""
+			if pushPublic {
+				visibility = "public"
+			} else if pushPrivate {
+				visibility = "private"
+			}
+
+			if pushDryRun || pushShowPreview {
+				return app.EmitResult("push", map[string]any{
+					"owner":         target.Owner,
+					"repo":          target.Repo,
+					"branch":        target.Branch,
+					"branches":      branches,
+					"remote":        pushRemote,
+					"visibility":    visibility,
+					"dry_run":       pushDryRun,
+					"show_preview":  pushShowPreview,
+					"findings":      totalFindings,
+					"allow_secrets": pushAllowSecrets,
+				}, func() error {
+					fmt.Fprintf(app.Out, "[preview] Would push %s/%s (%s) to %s (findings=%d)\n",
+						target.Owner, target.Repo, strings.Join(branches, ", "), pushRemote, totalFindings)
+					return nil
+				})
+			}
+
 			client, err := hub.NewClient(infra.HubURL())
 			if err != nil {
 				return exitcode.Wrap(exitcode.Network, err)
+			}
+			if visibility != "" {
+				_ = client.SetVisibilityExpected(cmd.Context(), target.Owner, target.Repo, visibility, "")
 			}
 			if pushRemote == "origin" {
 				if remotes, rerr := rp.Remotes(cmd.Context()); rerr == nil {
@@ -156,14 +238,19 @@ func addMergeRemoteCommands(root *cobra.Command, app *App) {
 					}
 				}
 			}
-			if err := client.Push(cmd.Context(), rp.Dir, pushRemote, target.Branch); err != nil {
-				return exitcode.Wrap(exitcode.Network, err)
+			for _, br := range branches {
+				if err := client.Push(cmd.Context(), rp.Dir, pushRemote, br); err != nil {
+					return exitcode.Wrap(exitcode.Network, err)
+				}
 			}
-			return app.EmitResult("push", map[string]string{
-				"owner":  target.Owner,
-				"repo":   target.Repo,
-				"branch": target.Branch,
-				"remote": pushRemote,
+			return app.EmitResult("push", map[string]any{
+				"owner":      target.Owner,
+				"repo":       target.Repo,
+				"branch":     target.Branch,
+				"branches":   branches,
+				"remote":     pushRemote,
+				"visibility": visibility,
+				"findings":   totalFindings,
 			}, func() error {
 				fmt.Fprintf(app.Out, "Pushed %s/%s@%s to %s\n", target.Owner, target.Repo, target.Branch, pushRemote)
 				return nil
@@ -171,6 +258,14 @@ func addMergeRemoteCommands(root *cobra.Command, app *App) {
 		},
 	}
 	pushCmd.Flags().StringVar(&pushRemote, "remote", "origin", "remote name")
+	pushCmd.Flags().BoolVar(&pushAll, "all", false, "push all local branches")
+	pushCmd.Flags().BoolVar(&pushVerify, "verify", false, "run pre-push secret and integrity verification")
+	pushCmd.Flags().BoolVar(&pushPrivate, "private", false, "set repository visibility to private")
+	pushCmd.Flags().BoolVar(&pushPublic, "public", false, "set repository visibility to public")
+	pushCmd.Flags().BoolVar(&pushAllowSecrets, "allow-secrets", false, "allow pushing even when secrets are detected")
+	pushCmd.Flags().BoolVar(&pushAudit, "audit", false, "audit session for privacy policy compliance before pushing")
+	pushCmd.Flags().BoolVar(&pushDryRun, "dry-run", false, "preview push without uploading")
+	pushCmd.Flags().BoolVar(&pushShowPreview, "show-preview", false, "show publication preview before uploading")
 	root.AddCommand(pushCmd)
 
 	// fetch

@@ -457,6 +457,7 @@ func extendRepoAndWorktreeCommands(root *cobra.Command, app *App) {
 	if rcCmd := findSubcommand(root, "rc"); rcCmd != nil {
 		attachMissingRCSubcommands(rcCmd, app)
 	}
+	attachExtraHubCollabSubcommands(root, app)
 }
 
 func findSubcommand(parent *cobra.Command, name string) *cobra.Command {
