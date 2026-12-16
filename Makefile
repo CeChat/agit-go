@@ -2,7 +2,7 @@
 
 BINARY   ?= aggo
 PKG      ?= ./cmd/aggo
-VERSION  ?= $(shell v=$$(git describe --tags --abbrev=0 2>/dev/null | sed -E 's/^(aggo-)?v//'); echo "$${v:-0.3.5}")
+VERSION  ?= $(shell v=$$(git describe --tags --abbrev=0 2>/dev/null | sed -E 's/^(aggo-)?v//'); echo "$${v:-0.4.0}")
 GO       ?= go
 FUZZTIME ?= 5s
 DIST_DIR ?= dist

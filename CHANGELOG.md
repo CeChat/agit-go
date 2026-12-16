@@ -5,6 +5,24 @@ All notable changes to **aggo** (`github.com/CeChat/agit-go`) will be documented
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-15
+
+### Added
+- **Native support for all 16 AI coding runtimes (zero CGO)**: Replaced all 8 placeholder adapters (`cursor`, `claude-desktop`, `hermes`, `openclaw`, `workbuddy`, `doubao-work`, `trae`, `trae-cn`) with native session discovery and parsers, and deepened `claude-code`, `codex`, `opencode` (V2 `session_v2` + `parent_id` subagents), `gemini-cli` (`projects.json` + `$patch`/`$rewindTo`/`$set` replay), `pi` (base64 `UserImage`), and `antigravity` (step-based JSONL + dual-root disambiguation), while preserving first-class `omp` v19.6.1 multi-agent support.
+- **Core domain, privacy, secrets & multi-runtime installer**:
+  - Expanded secret scanner to 249 Gitleaks + AgentGit rules with `PolicyStore` (`status`/`review`/`allow`/`unallow`/`block`) and stdin scanning.
+  - Added v2 hybrid X25519 + HKDF-SHA256 + AES-256-GCM `PrivacyEnvelopeV2` (backward-compatible with v1 decrypt), encrypted `RedactionDictionary`, `EvaluateAccess`, `LocalReadBudget`, and `ComposeView`.
+  - Added full upstream query syntax (`in:prompt|reply|tool|output|edit|summary`, `turns:>N`, `is:public|private|encrypted|local_only|fork`, `tool:`, `path:`, CJK tokenization).
+  - Added idempotent Hooks and MCP auto-registration across 9 runtimes, plus `AGENTS.md` generation, `bash`/`zsh`/`fish` completions, and command subskills.
+  - Added `session/meta.json` upstream fields (`session_privacy`, `committer_account`, `fork_origin`, `cwd_state`), file-line CRUD, memory 3-way merge/`distill`/`sync`, `.git/AGIT_MERGE_TX` lock, lock-free worktree pointer reader, pooled `git cat-file --batch` reader, Git LFS pointers, and `StopJournal`.
+- **Full Hub API, Git LFS, RC (`agitd`) & MCP contract**:
+  - Expanded `internal/hub` with remote PRs, repo/org collaborators & invitations, share listing/revocation, privacy vault/key exchange/grants/publication preview & 2-step visibility, scoped/paginated Hub search, activity & monthly reports, peer device control plane, and pure-Go Git LFS batch upload/download.
+  - Wired full RC daemon RPCs (`sources`, `local`, `cloud`, `revoke`, `grant`/`ungrant`/`grants`, `tunnel`, `land`, `terminal.*`, `approval.*`), `0600` Unix domain socket / Windows IPC, pure-Go Linux `/dev/ptmx` PTY, outbound Hub WebSocket relay, grant store, approval queue, and 5 bidirectional runtime harness adapters.
+  - Aligned MCP server with the 8 upstream unprefixed tools (`activity`, `search`, `show`, `view`, `status`, `commit`, `rc_status`, `rc_list`) with legacy `agit_*` aliases preserved.
+- **Full CLI, TUI & UI parity**:
+  - Added global `-C`/`--directory` and `--json-version`, top-level `save`, `overview`, `distill`, `__push-automatic`, and full subcommand trees under `file`, `memory`, `pr`, `repo`, `org`, `privacy`, `secrets`, `share`, `branch`, `merge`, `project`, `month`, `repair`, `hooks`, and `rc`, plus deepened `on`/`off`, `push`, `search`, `setup`, `upgrade`, `doctor`, and `export`.
+  - Added 11 headless-testable TUI screens (`adopt`, `configuration`, `history`, `initialize`, `naming`, `repos`, `selector`, `sessions`, `sharing`, `timeline`, `transcript`) and UI v2 formatters (`EnvelopeV2`/`FormatJSONV2`, `PrivacyPreviewRenderer`, `PublicationReportRenderer`).
+
 ## [0.3.5] - 2026-12-15
 
 ### Security & Hardening
